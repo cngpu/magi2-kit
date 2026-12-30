@@ -1,0 +1,63 @@
+schema_version: cngpu-manifest/v1
+name: magi2-kit
+repo: https://github.com/cngpu/magi2-kit
+hardware: mtt-s5000
+status: verified
+summary: Full-stack MAGI-2 (482B MoE native audio-video DiT) slimming, MUSA mp_31 inference acceleration, 1/2/4/8-GPU scaling, and zero-dependency resident WebUI serving on Moore Threads MTT S5000 (code-first; checkpoints converted locally in <1 GiB RAM).
+scope:
+  - video-generation
+  - audio-video
+  - quantization
+  - moe-inference
+  - fused-kernels
+  - attention-acceleration
+  - streaming-offload
+  - serving
+frameworks:
+  - LightX2V
+  - PyTorch (torch_musa)
+  - MATE
+  - Triton
+  - Qwen3.5
+  - TurboVAE
+  - EarVAE
+capabilities:
+  python_package: magi2_kit
+  doctor_provider: magi2_kit.doctor:run
+  unlocks_commands:
+    - magi2-kit doctor --json (MTT S5000 MUSA/MATE/memory/storage readiness probe)
+    - magi2-kit quantize (streaming <1 GiB RAM BF16->FP8/FP4/INT4 & 212s incremental FP8-backbone conversion)
+    - magi2-kit infer (1/2/4/8-GPU S5000 profiles with MATE MoE, unaligned SageAttention & TaylorCache)
+    - magi2-kit serve (resident multi-GPU HTTP API + zero-dependency Chinese WebUI)
+    - magi2-kit bundle export (portable weightless deployment bundles with SHA-256 verification)
+provides:
+  - id: s5000-magi2-mp31-ops
+    name: Native MUSA C++ mp_31 Hadamard / SwiGLU7 / MoE Epilogue Kernels
+    tasks: [moe, hadamard, fwht, fp8, fp4, swiglu, video-generation, kernel]
+    repo_path: magi2_kit/kernels/musa_mp31
+    python_module: magi2_kit.kernels.musa_mp31
+    verify_cmd: python -m magi2_kit.backends.verify_mate --require-native --rows 131072 --repeats 5
+  - id: s5000-magi2-sage-attn
+    name: Arbitrary-Length Unaligned MATE SageAttention with Learnable Sinks
+    tasks: [attention, sage-attention, fp8, long-video, video-generation]
+    repo_path: magi2_kit/backends/musa_mp31
+    python_module: magi2_kit.backends.musa_mp31
+    verify_cmd: python -m magi2_kit.backends.verify_mate
+  - id: s5000-magi2-stream-quant
+    name: Low-RAM (<1 GiB RSS) Streaming MAGI-2 Quantizer & Incremental FP8-Backbone Overlay
+    tasks: [quantization, fp8, fp4, int4, hadamard, mse, checkpoint-conversion]
+    repo_path: magi2_kit/quantize
+    python_module: magi2_kit.quantize
+    verify_cmd: python benchmarks/quant_memory.py --device cpu
+  - id: s5000-magi2-stream-infer
+    name: 1/2/4/8-GPU Async Double-Buffered FP4 MoE Streaming & Resident LightX2V Adapter
+    tasks: [inference, expert-parallel, offload, video-generation, audio-video, taylor-cache]
+    repo_path: magi2_kit/integrations/lightx2v
+    python_module: magi2_kit.integrations.lightx2v
+    verify_cmd: magi2-kit infer --profile s5000-8x-quality --dry-run
+  - id: s5000-magi2-serve
+    name: Zero-Dependency Resident Multi-GPU HTTP Queue & Chinese WebUI
+    tasks: [serving, webui, http-api, multimodal, video-generation, audio-video]
+    repo_path: magi2_kit/serve
+    python_module: magi2_kit.serve
+    verify_cmd: magi2-kit serve --profile s5000-4x-720p --dry-run

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magi2-kit"
+version = "0.4.1"
+description = "Streaming MAGI-2 checkpoint conversion, inference adapters and quality evaluation"
+requires-python = ">=3.10"
+dependencies = ["safetensors>=0.8.0", "numpy>=1.23", "PyYAML>=6"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+magi2-kit = "magi2_kit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["magi2_kit*"]
+
+[tool.setuptools.package-data]
+magi2_kit = ["licenses/MAGI-2/*", "profiles/*.yaml", "eval/README.md", "kernels/musa_mp31/*.mu", "serve/index.html", "examples/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 105

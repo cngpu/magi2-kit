@@ -1,0 +1,7 @@
+backend: cuda
+world_size: 8
+policy: full-fp8-channel
+dense: fp8
+routed_experts: fp8_e4m3_channel
+activation: fp8
+dense_weight_sharding: false

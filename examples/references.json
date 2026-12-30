@@ -1,0 +1,18 @@
+[
+  {
+    "task": "i2av",
+    "prompt": "Start on the pier in the first frame. Follow the red boat in the photo across the bay. Match the camera motion of the video and the sound of waves in the recording.",
+    "image_path": "media/pier.png",
+    "reference_groups": [
+      {"image_path": "media/boat.jpg"},
+      {"video_path": "media/tracking.mp4"},
+      {"audio_path": "media/waves.wav"}
+    ],
+    "resolution": "540p",
+    "aspect_ratio": "16:9",
+    "fps": 12.5,
+    "seconds": 5.2,
+    "seed": 42,
+    "output": "pier.mp4"
+  }
+]

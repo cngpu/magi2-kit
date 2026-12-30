@@ -1,0 +1,13 @@
+[
+  {
+    "task": "t2av",
+    "prompt": "A white egret skims the lake at sunrise. Follow the bird as its wings brush the water. A distant bird calls twice.",
+    "resolution": "720p",
+    "aspect_ratio": "16:9",
+    "fps": 25,
+    "seconds": 10,
+    "progressive_resolution": true,
+    "seed": 42,
+    "output": "egret-720p.mp4"
+  }
+]

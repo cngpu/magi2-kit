@@ -1,0 +1,11 @@
+backend: musa_mp31
+world_size: 4
+policy: experts-fp4-e2m1-g32-backbone-fp8
+dense: fp8
+routed_experts: fp4_e2m1_g32
+activation: fp8
+rotation: 128
+mse_opt: true
+dense_weight_sharding: true
+stream_offload: true
+resident_moe_layers: 28

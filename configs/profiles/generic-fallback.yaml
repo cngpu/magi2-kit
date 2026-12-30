@@ -1,0 +1,7 @@
+backend: torch_fallback
+world_size: 1
+policy: original
+dense: bf16
+routed_experts: bf16
+activation: bf16
+dense_weight_sharding: false

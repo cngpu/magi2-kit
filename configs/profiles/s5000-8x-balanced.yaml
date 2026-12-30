@@ -1,0 +1,9 @@
+backend: musa_mp31
+world_size: 8
+policy: experts-asym-w13-fp4-w2-fp8
+dense: bf16
+routed_experts: fp4_w13_fp8_w2
+activation: fp8
+rotation: 128
+mse_opt: true
+dense_weight_sharding: true

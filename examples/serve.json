@@ -1,0 +1,9 @@
+{
+  "prompt": "A dragonfly lands on a reed beside a gently flowing stream. Hear the water flowing over pebbles.",
+  "resolution": "540p",
+  "aspect_ratio": "1:1",
+  "fps": 12.5,
+  "seconds": 5.2,
+  "seed": 42,
+  "taylor_cache": true
+}

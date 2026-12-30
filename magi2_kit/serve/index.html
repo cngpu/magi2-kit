@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MAGI-2 · 音画工作台</title>
+<style>
+:root{color-scheme:dark;--bg:#101215;--card:#191c21;--field:#12151a;--line:#32363e;--text:#eff2f5;--dim:#a8afbc;--accent:#b9f5cf}
+*{box-sizing:border-box}body{margin:0;font:14px/1.55 system-ui,"PingFang SC",sans-serif;background:var(--bg);color:var(--text)}
+header{border-bottom:1px solid var(--line)}.bar,main{max-width:1392px;margin:auto;padding:0 4vw}
+.bar,.row,.tag,.upload,.task,.title{display:flex;align-items:center;gap:10px}.bar{height:73px;justify-content:space-between}
+b{letter-spacing:.02em}h1{font-size:19px;margin:0;font-weight:700;letter-spacing:.04em}h2{font-size:16px;margin:0}small,.dim{color:var(--dim);font-size:12px}
+.tag{font-size:12px;color:var(--dim)}.dot{width:7px;height:7px;border-radius:50%;background:#e4a63b}.dot.ready{background:var(--accent);box-shadow:0 0 10px #91ffad77}
+main{display:grid;grid-template-columns:minmax(330px,390px) minmax(0,1fr);gap:24px;padding-block:28px 52px}
+.panel{padding:22px;background:var(--card);border:1px solid #2b3037;border-radius:18px}
+form{display:grid;gap:16px;align-content:start}.title,.row{justify-content:space-between}.title{margin-bottom:15px}.right{min-width:0}
+button,input,select,textarea{font:inherit;color:inherit}button,a,label.upload,select,input[type=checkbox]{cursor:pointer}
+textarea,select,input[type=number]{padding:10px 11px;background:var(--field);border:1px solid var(--line);border-radius:9px;width:100%;margin-top:7px}
+textarea{display:block;resize:vertical;min-height:112px;line-height:1.7}textarea::placeholder{color:#858e9f}
+button{border:0;border-radius:9px;background:var(--line);padding:8px 14px}button:hover,.upload:hover{filter:brightness(1.16)}
+:focus-visible,.upload:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.upload{border:1px dashed #49505a;border-radius:10px;justify-content:center;min-height:68px;flex-direction:column;gap:3px;position:relative;overflow:hidden;padding:7px;text-align:center}
+.upload input{position:absolute;width:1px;height:1px;opacity:0}.upload small{max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
+.grid label{min-width:0}.grid label,.switch{font-size:13px}
+hr{border:0;border-top:1px solid var(--line);width:100%;margin:0}
+.switch{display:flex;gap:8px;align-items:center}input[type=checkbox]{accent-color:var(--accent);width:17px;height:17px;margin:0}
+#send{background:var(--accent);color:#13281d;font-weight:700;padding:13px;font-size:15px}button:disabled{opacity:.55;cursor:wait}
+a{color:var(--accent);text-decoration:none}#error{color:#ffc2a4}#error:empty,[hidden]{display:none!important}
+.screen{position:relative;overflow:hidden;border-radius:12px;aspect-ratio:16/9;background:#080b0d;display:grid;place-items:center}
+.screen svg,video{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+#hint{z-index:1;color:#c5d1de;font-size:13px;position:absolute;bottom:8%;letter-spacing:.06em}
+#status{font-size:12px;color:var(--accent)}#caption{margin:13px 0 0;color:var(--dim);overflow-wrap:anywhere;font-size:13px}
+.task{width:100%;border-top:1px solid var(--line);background:transparent;border-radius:0;text-align:left;padding:15px 0}
+.task:hover{color:var(--accent)}.task .dim{white-space:nowrap}.task .name{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.task.selected .name{color:var(--accent)}.task:last-child{padding-bottom:0}
+.queue{margin-top:20px}.queue p{margin:0;padding-top:12px;border-top:1px solid var(--line)}
+@media(max-width:860px){main{grid-template-columns:1fr;gap:18px;padding-block:18px}.panel{padding:17px}.bar{height:61px}.wide{display:none}}
+</style>
+</head>
+<body>
+<header><div class="bar"><div class="row">
+<svg width="33" height="32" viewBox="0 0 34 32" aria-hidden="true"><g fill="none" stroke="#b9f5cf" stroke-width="3.6" stroke-linecap="round"><path d="M3 14v5m7-11v16m7-21v26m7-19v12m7-7v3"/></g></svg>
+<h1>MAGI-2</h1><small class="wide">音画工作台</small></div>
+<div class="tag"><span id="profile" class="wide"></span><span class="dot" id="dot"></span><span id="health">正在连接</span></div>
+</div></header>
+<main>
+<form class="panel" id="form">
+<div class="row"><h2>创建视频</h2><small id="task">文字生成</small></div>
+<label>画面和声音<textarea required name="prompt" maxlength="16384" placeholder="例如，薄雾笼罩清晨的湖面。镜头跟着一只白鹭掠过水面，远处传来两声鸟鸣。"></textarea></label>
+<div class="grid">
+<label class="upload"><input type="file" name="first_frame" accept=".png,.jpg,.jpeg,.webp"><span>＋ 添加首帧</span><small>可选图片</small></label>
+<label class="upload"><input type="file" name="references" multiple accept=".png,.jpg,.jpeg,.webp,.wav,.mp3,.m4a,.flac,.mp4,.mov,.webm"><span>＋ 参考素材</span><small>图像、视频、音频</small></label>
+</div>
+<div class="row"><small>上传总量上限 128 MiB</small><button type="button" id="clear">清除素材</button></div>
+<hr>
+<div class="grid">
+<label>分辨率<select name="resolution"><option>540p</option><option>720p</option></select></label>
+<label>画幅<select name="aspect_ratio"><option>16:9</option><option>9:16</option><option>1:1</option><option>4:3</option><option>3:4</option><option>21:9</option></select></label>
+<label>帧率<select name="fps"><option>12.5</option><option>25</option></select></label>
+<label>时长（秒）<input type="number" name="seconds" min="0.1" step="0.1" required value="5.2"></label>
+</div>
+<label>随机种子<input type="number" name="seed" min="0" max="4294967295" value="42" required></label>
+<div class="row"><label class="switch"><input type="checkbox" name="progressive_resolution">渐进分辨率</label><small>720p · 25 fps</small></div>
+<div class="row"><label class="switch"><input type="checkbox" name="taylor_cache">Taylor Cache</label><small id="schedule">跳过 4 步</small></div>
+<button id="send">加入生成队列 &nbsp; ↗</button>
+<div role="alert" id="error"></div>
+</form>
+<div class="right">
+<section class="panel">
+<div class="title"><h2>预览</h2><span id="status" aria-live="polite"></span><a hidden download id="download">下载 MP4 ↓</a></div>
+<div class="screen">
+<svg viewBox="0 0 800 450" aria-hidden="true" id="art">
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#152137"/><stop offset=".45" stop-color="#425f77"/><stop offset=".72" stop-color="#d7a68b"/><stop offset="1" stop-color="#334861"/></linearGradient>
+<linearGradient id="lake" x2="0" y2="1"><stop stop-color="#617d8d"/><stop offset="1" stop-color="#101924"/></linearGradient>
+<radialGradient id="light"><stop stop-color="#f9d2aa" stop-opacity=".84"/><stop offset="1" stop-color="#ffbb99" stop-opacity="0"/></radialGradient>
+<pattern id="ripples" width="260" height="21" patternUnits="userSpaceOnUse"><path d="M4 4h40m49 8h76m24-8h44M35 16h45m104 1h38" stroke="#dcedf3" opacity=".12"/></pattern>
+</defs>
+<path fill="url(#sky)" d="M0 0h800v450H0z"/>
+<circle fill="url(#light)" cx="467" cy="231" r="221"/><circle cx="467" cy="223" r="53" fill="#ffe3be"/>
+<path d="M0 164L75 195 107 184 262 237 338 205 419 246 527 217 610 242 730 181 800 152V310H0" fill="#657787"/>
+<path d="M0 129L129 191 182 208 248 247 391 279 516 253 568 254 703 193 800 182V336H0Z" fill="#334e62"/>
+<path d="M0 194Q122 220 196 257T419 304L547 283 621 263 686 261 800 217V326H0Z" fill="#203548"/>
+<path fill="url(#lake)" d="M0 304h800v146H0z"/><path fill="url(#ripples)" d="M0 304h800v146H0z"/>
+<path fill="#112130" d="M0 233L75 273 159 280 207 311 280 319 0 339ZM800 251L701 279 668 296 573 315 800 325Z"/>
+<path d="M440 307h52m-63 6h47m-22 6h54m-76 9h44m-11 7h30m-44 16h37" stroke="#ffe3be" opacity=".62" stroke-linecap="round"/>
+<path d="M265 155q9-2 15 5q5-11 13-12m26 28q6-2 11 3q3-7 9-8" fill="none" stroke="#223849" stroke-width="2"/>
+</svg>
+<div id="hint">生成后可在这里播放音画</div><video hidden id="video" controls playsinline preload="metadata"></video>
+</div>
+<div id="caption">选择任务可查看进度或播放成片。</div>
+</section>
+<section class="panel queue"><div class="title"><h2>本页任务</h2><small id="length"></small></div>
+<div id="jobs"><p class="dim">还没有生成任务</p></div></section>
+</div>
+</main>
+<script>
+const el=id=>document.getElementById(id), form=el("form"), f=form.elements;
+const labels={queued:"排队中", running:"生成中", completed:"已完成",failed:"失败",loading:"加载中",ready:"模型就绪",draining:"停止接单"};
+let selected=null,defaults=null,polling=false;
+const jobs=new Map();
+function uploads(){
+ for(const input of [f.first_frame,f.references]){
+ const files=Array.from(input.files);
+ input.closest("label").querySelector("small").textContent=files.length?(files.length>1?files.length+" 个文件":files[0].name):(input===f.first_frame?"可选图片":"图像、视频、音频");
+ }
+ el("task").textContent=f.first_frame.files.length?"首帧生成":"文字生成";
+}
+f.first_frame.onchange=f.references.onchange=uploads;
+el("clear").onclick=()=>{f.references.value=f.first_frame.value="";uploads()};
+function modes(){
+ if(f.progressive_resolution.checked){
+ f.resolution.value="720p";f.fps.value="25";f.taylor_cache.checked=false;
+ }
+ f.taylor_cache.disabled=f.resolution.disabled=f.fps.disabled=f.progressive_resolution.checked;
+}
+f.progressive_resolution.onchange=modes;
+function show(id){
+ selected=id;const j=jobs.get(id), ready=j.status==="completed";
+ el("status").textContent=labels[j.status];el("caption").textContent=j.error||j.prompt;
+ el("hint").textContent=j.status==="failed"?"生成失败，请查看服务日志":labels[j.status];
+ const v=el("video"), a=el("download");
+ v.hidden=a.hidden=!ready;el("hint").hidden=ready;el("art").toggleAttribute("hidden",ready);
+ if(ready){if(v.getAttribute("src")!==j.output)v.src=j.output;a.href=j.output+"?download"}
+ else{v.pause();v.removeAttribute("src")}
+ for(const [key,job] of jobs)job.button.classList.toggle("selected",key===id);
+}
+async function request(path,options){
+ const r=await fetch(path,options),data=await r.json();if(!r.ok)throw Error(data.error||r.status);return data;
+}
+async function refresh(){
+ if(polling)return;polling=true;
+ try{
+ const state=await request("/health");el("profile").textContent=state.profile;
+ el("health").textContent=labels[state.model]||state.model;
+ el("dot").classList.toggle("ready",["running","ready"].includes(state.model));
+ el("length").textContent="全机等待 "+state.queue_length;
+ if(defaults===null){defaults=state.taylor_skip_steps;f.taylor_cache.checked=!!defaults.length;el("schedule").textContent="跳过 "+(defaults.length||4)+" 步";modes()}
+ for(const [id,job] of jobs){
+ if(!["queued","running"].includes(job.status))continue;
+ const info=await request("/api/jobs/"+id);
+ if(job.status!==info.status){Object.assign(job,info);job.button.lastChild.textContent=labels[job.status];if(id===selected)show(id)}
+ }
+ }catch{el("health").textContent="连接中断，正在重试";el("dot").classList.remove("ready")}finally{polling=false}
+}
+form.onsubmit=async event=>{
+ event.preventDefault();el("send").disabled=true;el("error").textContent="";
+ try{
+ const data=new FormData(form);
+ for(const key of ["seconds","seed"])data.set(key,String(f[key].valueAsNumber));
+ data.set("progressive_resolution",String(f.progressive_resolution.checked));
+ data.set("resolution",f.resolution.value);data.set("fps",f.fps.value);
+ if(!defaults?.length||!f.taylor_cache.checked)data.set("taylor_cache",String(f.taylor_cache.checked));
+ else data.delete("taylor_cache");
+ const info=await request("/api/jobs",{method:"POST",body:data});
+ const b=document.createElement("button");b.className="task";
+ for(const [cls,value] of [["dim",info.id.slice(0,6)],["name",f.prompt.value],["dim",labels[info.status]]]){
+ const s=document.createElement("span");s.className=cls;s.textContent=value;b.append(s)}
+ if(!jobs.size)el("jobs").replaceChildren();
+ jobs.set(info.id,{...info,prompt:f.prompt.value,button:b});b.onclick=()=>show(info.id);el("jobs").prepend(b);show(info.id);refresh()
+ }catch(e){el("error").textContent=e.message}finally{el("send").disabled=false}
+};
+refresh();setInterval(refresh,2000);
+</script>
+</body>
+</html>

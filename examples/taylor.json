@@ -1,0 +1,24 @@
+[
+  {
+    "task": "t2av",
+    "prompt": "A tram passes through a snowy street, ringing its bell.",
+    "resolution": "540p",
+    "aspect_ratio": "9:16",
+    "fps": 12.5,
+    "seconds": 5.2,
+    "seed": 42,
+    "taylor_cache": false,
+    "output": "tram-full.mp4"
+  },
+  {
+    "task": "t2av",
+    "prompt": "A tram passes through a snowy street, ringing its bell.",
+    "resolution": "540p",
+    "aspect_ratio": "9:16",
+    "fps": 12.5,
+    "seconds": 5.2,
+    "seed": 42,
+    "taylor_skip_steps": [5, 8, 11, 14],
+    "output": "tram-taylor.mp4"
+  }
+]

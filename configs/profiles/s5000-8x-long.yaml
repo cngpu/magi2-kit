@@ -1,0 +1,7 @@
+backend: musa_mp31
+world_size: 8
+policy: experts-int4-g128
+dense: bf16
+routed_experts: int4_g128
+activation: fp8
+dense_weight_sharding: true
