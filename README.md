@@ -1,5 +1,7 @@
 # magi2-kit 0.4.1
 
+> **Live Showcase & 21 Verified S5000 Audio-Video Demos:** [https://cngpu.org/magi2-kit/](https://cngpu.org/magi2-kit/) · [MTT S5000 Card on CNGPU](https://cngpu.org/cards/mtt-s5000/)
+
 Linux tools for MAGI-2 slimming, LightX2V MUSA/CUDA inference, resident WebUI serving,
 hardware checks and quality evaluation on domestic MTT S5000 GPUs and general Linux nodes.
 The target is the official 40-layer 482B MAGI-2 DiT with 16 routing heads and 256 experts per head.
