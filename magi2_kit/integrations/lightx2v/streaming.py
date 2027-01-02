@@ -1,5 +1,6 @@
 """Rank-local FP4 weight staging for LightX2V's eager transformer."""
 
+import time
 import warnings
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -59,21 +60,37 @@ class _Slot:
 
 
 class ExpertStream:
-    """One producer, one compute stream. Consecutive MoE blocks use opposite slots."""
+    """One producer, one compute stream. Consecutive MoE blocks use opposite slots.
 
-    def __init__(self, device, resident):
+    Supports cross-step prefetch (starting the first streamed layer of step t+1 as
+    soon as the last streamed layer of step t completes or starts on the opposite
+    slot) and opt-in H2D stall instrumentation via ``profiler`` (zero overhead when
+    ``profiler is None``).
+    """
+
+    def __init__(self, device, resident, *, profiler=None):
         self.device = torch.device(device)
         self.first = 2 + resident
         self.runtime = None if self.device.type == "cpu" else torch.get_device_module(self.device)
         self.transfer = self.runtime.Stream(device=self.device) if self.runtime else None
         self.pin = self.runtime is not None
-        self.host = {}
-        self.slots = {}
+        self.host: dict[int, Bank] = {}
+        self.slots: dict[int, _Slot] = {}
+        self._profiler = profiler
+        self._first_index: int | None = None
+        self._last_index: int | None = None
+        self.layers_fetched: int = 0
+        self.prefetch_hits: int = 0
+        self.h2d_wait_ms: float = 0.0
+        self.host_bytes: int = 0
 
     def host_tensor(self, t):
         if self.pin:
             try:
-                return t.pin_memory()
+                src = t if t.is_contiguous() else t.contiguous()
+                if src.is_pinned() and src.untyped_storage().nbytes() > src.nbytes:
+                    src = src.clone(memory_format=torch.contiguous_format)
+                return src.pin_memory()
             except (RuntimeError, OSError) as exc:
                 self.pin = False
                 warnings.warn(
@@ -89,6 +106,11 @@ class ExpertStream:
         if layer.index in self.host:
             raise ValueError("duplicate streamed block")
         self.host[layer.index] = bank
+        self.host_bytes += sum(t.nbytes for t in bank.tensors())
+        if self._first_index is None or layer.index < self._first_index:
+            self._first_index = layer.index
+        if self._last_index is None or layer.index > self._last_index:
+            self._last_index = layer.index
         layer.handle = torch.empty(1, dtype=torch.int8, device=self.device)
         return layer.handle, torch.empty_like(layer.handle)
 
@@ -96,6 +118,7 @@ class ExpertStream:
         pos = index % 2
         slot = self.slots.get(pos)
         if slot is not None and slot.index == index:
+            self.prefetch_hits += 1
             return slot
         src = self.host[index]
         with self.runtime.stream(self.transfer) if self.runtime else nullcontext():
@@ -114,12 +137,36 @@ class ExpertStream:
             if self.runtime:
                 slot.ready.record(self.transfer)
             slot.index = index
+        self.layers_fetched += 1
+        if self._profiler is not None:
+            self._profiler.record_stream_fetch()
         return slot
 
     def before_block(self, index):
         for i in (index, index + 1):
             if i in self.host:
                 self._stage(i)
+        # Cross-step prefetch: when entering the last streamed layer and the first
+        # streamed layer of step t+1 lives in the opposite slot, prefetch it in
+        # parallel with this block's compute so the next step has zero cold stall.
+        if (
+            self._last_index is not None
+            and index == self._last_index
+            and self._first_index is not None
+            and self._first_index != self._last_index
+            and (self._first_index % 2) != (self._last_index % 2)
+        ):
+            self._stage(self._first_index)
+
+    def after_block(self, index):
+        """Prefetch the first streamed layer of step t+1 once the last streamed layer finishes."""
+        if (
+            self._last_index is not None
+            and index == self._last_index
+            and self._first_index is not None
+            and self._first_index in self.host
+        ):
+            self._stage(self._first_index)
 
     @contextmanager
     def acquire(self, layer):
@@ -129,7 +176,20 @@ class ExpertStream:
         slot = self._stage(layer.index)
         if self.runtime:
             compute = self.runtime.current_stream(self.device)
-            compute.wait_event(slot.ready)
+            if self._profiler is not None:
+                # Synchronize the compute stream up to this point, then time only
+                # the residual host/compute stall waiting for slot.ready.
+                compute.synchronize()
+                t0 = time.perf_counter()
+                slot.ready.synchronize()
+                wait_ms = (time.perf_counter() - t0) * 1000.0
+                self.h2d_wait_ms += wait_ms
+                self._profiler.record_stream_wait(wait_ms)
+                compute.wait_event(slot.ready)
+            else:
+                compute.wait_event(slot.ready)
+        elif self._profiler is not None:
+            self._profiler.record_stream_wait(0.0)
         try:
             yield replace(layer, banks=[slot.bank])
         finally:
@@ -150,3 +210,6 @@ class ExpertStream:
     def close(self):
         self.release_slots()
         self.host.clear()
+        self._first_index = None
+        self._last_index = None
+        self.host_bytes = 0

@@ -1,6 +1,7 @@
 """MATE 0.2.7 mp_31 calls. Keep transport alignment separate from checkpoint layout."""
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 
 import torch
 
@@ -10,6 +11,9 @@ from . import fused_ops
 from .sparse_attn import SparseAttnConfig, SparseStepState, bsa_attention
 
 ALIGN = {"fp4_g32": 256, "int4_g128": 128, "fp8_block128": 1}
+_W13_BUDGET_BYTES = 2**30
+_MAX_WORKSPACE_ROWS = _W13_BUDGET_BYTES // (4096 * 2)  # 131,072 rows -> <= 1 GiB W13 BF16
+_MAX_QUANT_SLAB_BYTES = _MAX_WORKSPACE_ROWS * 2048  # 256 MiB (shared between lhs & hidden)
 _NULL_CTX = nullcontext()
 
 
@@ -17,20 +21,211 @@ def _stage(profiler, name: str, device=None):
     return _NULL_CTX if profiler is None else profiler.stage(name, device)
 
 
-def _layout(counts, rows, kind):
+@dataclass(frozen=True)
+class PaddedLayout:
+    """Padded routing layout for MATE ragged GEMMs and valid-row fused kernels."""
+
+    ids: torch.Tensor
+    dst_row: torch.Tensor | None
+    pad_to_valid: torch.Tensor | None
+    m_pad: int
+
+
+class PaddedWorkspace:
+    """Bounded per-device workspace reusing layout tables and FP8 activation slabs.
+
+    Strictly capped so cached buffers never grow beyond the <= 1 GiB W13 padded
+    budget (``max_rows <= 131,072`` by default). Requests exceeding ``max_rows``
+    bypass the cache and allocate fresh temporary tensors.
+    """
+
+    def __init__(self, *, max_rows: int = _MAX_WORKSPACE_ROWS):
+        if max_rows < 0:
+            raise ValueError("max_rows must be non-negative")
+        self.max_rows = int(max_rows)
+        self._prefix: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._layout_slots: dict[int, list[torch.Tensor | None]] = {}
+        self._q_slab: torch.Tensor | None = None
+        self._s_slab: torch.Tensor | None = None
+        self.hits: int = 0
+        self.misses: int = 0
+
+    @property
+    def alloc_bytes(self) -> int:
+        total = 0
+        for tensors in self._prefix.values():
+            total += sum(t.nbytes for t in tensors)
+        for slot_bufs in self._layout_slots.values():
+            total += sum(t.nbytes for t in slot_bufs if t is not None)
+        if self._q_slab is not None:
+            total += self._q_slab.nbytes
+        if self._s_slab is not None:
+            total += self._s_slab.nbytes
+        return total
+
+    def prefix_buffers(self, num_experts: int, device):
+        bufs = self._prefix.get(num_experts)
+        if bufs is not None and bufs[0].device == device:
+            self.hits += 1
+            return bufs
+        self.misses += 1
+        bufs = (
+            torch.empty((num_experts,), dtype=torch.int32, device=device),
+            torch.empty((num_experts,), dtype=torch.int32, device=device),
+            torch.empty((num_experts,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int32, device=device),
+        )
+        # Keep only the active expert count cached so repeated shapes reuse buffers cleanly.
+        self._prefix.clear()
+        self._prefix[num_experts] = bufs
+        return bufs
+
+    def layout_buffers(self, m_pad: int, rows: int, device, *, slot: int = 0):
+        if m_pad == 0:
+            return (
+                torch.empty((0,), dtype=torch.int32, device=device),
+                torch.empty((rows,), dtype=torch.int64, device=device),
+                torch.empty((0,), dtype=torch.int32, device=device),
+            )
+        if m_pad > self.max_rows or rows > self.max_rows:
+            self.misses += 1
+            return (
+                torch.empty((m_pad,), dtype=torch.int32, device=device),
+                torch.empty((rows,), dtype=torch.int64, device=device),
+                torch.empty((m_pad,), dtype=torch.int32, device=device),
+            )
+        entry = self._layout_slots.get(slot)
+        if (
+            entry is not None
+            and entry[0].device == device
+            and len(entry[0]) >= m_pad
+            and len(entry[1]) >= rows
+        ):
+            self.hits += 1
+            return entry[0][:m_pad], entry[1][:rows], entry[2][:m_pad]
+        self.misses += 1
+        cap_pad = min(self.max_rows, max(m_pad, len(entry[0]) if entry is not None else 0))
+        cap_rows = min(self.max_rows, max(rows, len(entry[1]) if entry is not None else 0))
+        ids_buf = torch.empty((cap_pad,), dtype=torch.int32, device=device)
+        dst_buf = torch.empty((cap_rows,), dtype=torch.int64, device=device)
+        p2v_buf = torch.empty((cap_pad,), dtype=torch.int32, device=device)
+        self._layout_slots[slot] = [ids_buf, dst_buf, p2v_buf]
+        return ids_buf[:m_pad], dst_buf[:rows], p2v_buf[:m_pad]
+
+    def quant_buffers(self, rows: int, width: int, scale_cols: int, device):
+        """Return reusable contiguous (q_u8[rows, width], s_f32[rows, scale_cols]) buffers."""
+        if rows == 0:
+            return (
+                torch.empty((0, width), dtype=torch.uint8, device=device),
+                torch.empty((0, scale_cols), dtype=torch.float32, device=device),
+            )
+        q_bytes = rows * width
+        s_elems = rows * scale_cols
+        max_q_bytes = min(_MAX_QUANT_SLAB_BYTES, self.max_rows * 2048)
+        max_s_elems = self.max_rows * 16
+        if rows > self.max_rows or q_bytes > max_q_bytes or s_elems > max_s_elems:
+            self.misses += 1
+            return (
+                torch.empty((rows, width), dtype=torch.uint8, device=device),
+                torch.empty((rows, scale_cols), dtype=torch.float32, device=device),
+            )
+        reused = True
+        if self._q_slab is None or self._q_slab.device != device or self._q_slab.numel() < q_bytes:
+            self._q_slab = torch.empty((q_bytes,), dtype=torch.uint8, device=device)
+            reused = False
+        if self._s_slab is None or self._s_slab.device != device or self._s_slab.numel() < s_elems:
+            self._s_slab = torch.empty((s_elems,), dtype=torch.float32, device=device)
+            reused = False
+        if reused:
+            self.hits += 1
+        else:
+            self.misses += 1
+        return self._q_slab[:q_bytes].view(rows, width), self._s_slab[:s_elems].view(rows, scale_cols)
+
+    def release(self) -> None:
+        self._prefix.clear()
+        self._layout_slots.clear()
+        self._q_slab = None
+        self._s_slab = None
+
+
+_WORKSPACES: dict[str, PaddedWorkspace] = {}
+
+
+def get_padded_workspace(device) -> PaddedWorkspace:
+    key = str(torch.device(device))
+    ws = _WORKSPACES.get(key)
+    if ws is None:
+        ws = PaddedWorkspace()
+        _WORKSPACES[key] = ws
+    return ws
+
+
+def clear_padded_workspaces() -> bool:
+    freed = any(ws.alloc_bytes > 0 for ws in _WORKSPACES.values())
+    for ws in _WORKSPACES.values():
+        ws.release()
+    _WORKSPACES.clear()
+    return freed
+
+
+def build_padded_layout(
+    counts,
+    rows: int,
+    kind: str,
+    *,
+    native=None,
+    workspace: PaddedWorkspace | None = None,
+    slot: int = 0,
+) -> PaddedLayout:
+    """Build padded layout ``(ids, dst_row, pad_to_valid, m_pad)`` in one pass.
+
+    Uses the native MUSA prefix-scan + table-fill kernels when available and a
+    vectorized zero-loop PyTorch implementation otherwise.
+    """
     alignment = ALIGN[kind]
     if alignment == 1:
-        return counts, None, rows
+        return PaddedLayout(counts, None, None, rows)
+    if native is not None and getattr(native, "has_layout", False):
+        ids, dst_row, pad_to_valid, m_pad = native.build_layout(
+            counts, rows, alignment, workspace=workspace, slot=slot
+        )
+        return PaddedLayout(ids, dst_row, pad_to_valid, m_pad)
     padded = padded_counts(counts, alignment)
     m_pad = int(padded.sum().item())
+    if m_pad == 0:
+        empty_ids = counts.new_empty((0,), dtype=torch.int32)
+        empty_dst = counts.new_empty((rows,), dtype=torch.int64)
+        empty_p2v = counts.new_empty((0,), dtype=torch.int32)
+        return PaddedLayout(empty_ids, empty_dst, empty_p2v, 0)
     e = torch.arange(len(counts), device=counts.device, dtype=torch.int32)
-    ids = torch.repeat_interleave(e, padded, output_size=m_pad)
     gap = padded - counts
     before = gap.cumsum(0) - gap
-    index = torch.arange(rows, device=counts.device) + torch.repeat_interleave(
-        before, counts, output_size=rows
-    )
-    return ids, index, m_pad
+    if workspace is not None:
+        ids, dst_row, pad_to_valid = workspace.layout_buffers(m_pad, rows, counts.device, slot=slot)
+        ids.copy_(torch.repeat_interleave(e, padded, output_size=m_pad))
+        if rows:
+            dst_row.copy_(
+                torch.arange(rows, device=counts.device, dtype=torch.int64)
+                + torch.repeat_interleave(before, counts, output_size=rows)
+            )
+        pad_to_valid.fill_(-1)
+        if rows:
+            pad_to_valid.scatter_(0, dst_row, torch.arange(rows, device=counts.device, dtype=torch.int32))
+    else:
+        ids = torch.repeat_interleave(e, padded, output_size=m_pad)
+        dst_row = torch.arange(rows, device=counts.device, dtype=torch.int64) + torch.repeat_interleave(
+            before, counts, output_size=rows
+        )
+        pad_to_valid = torch.full((m_pad,), -1, device=counts.device, dtype=torch.int32)
+        if rows:
+            pad_to_valid.scatter_(0, dst_row, torch.arange(rows, device=counts.device, dtype=torch.int32))
+    return PaddedLayout(ids, dst_row, pad_to_valid, m_pad)
+
+
+def _layout(counts, rows, kind):
+    layout = build_padded_layout(counts, rows, kind)
+    return layout.ids, layout.dst_row, layout.m_pad
 
 
 def _prepared(gemm, lhs, q, scale, layout, kind):
@@ -86,63 +281,133 @@ def mate_mm(gemm, x, q, scale, counts, kind):
     layout, index, m = _layout(counts, len(x), kind)
     a, s = quantize_activations_fp8(x, block_k=128 if index is None else None)
     if index is not None:
-        buf = x.new_zeros((m, x.shape[1]), dtype=torch.uint8)
-        a = buf.index_copy_(0, index, a.view(torch.uint8)).view(torch.float8_e4m3fn)
-        s = s.new_ones((m, 1)).index_copy_(0, index, s)
+        a, s = fused_ops.gather_to_padded_fp8(a, s, None, index, m)
     output = _prepared(gemm, (a, s), q, scale, layout, kind)
     return (output if index is None else output.index_select(0, index)).to(x.dtype)
 
 
-def fused_routed(gemm, x, counts, order, weights, bank, rotation, *, native=None, profiler=None):
+def fused_routed(
+    gemm,
+    x,
+    counts,
+    order,
+    weights,
+    bank,
+    rotation,
+    *,
+    native=None,
+    profiler=None,
+    workspace=None,
+):
     """Feed quantized epilogues directly into MATE. W13 is gate-then-up."""
     up, down = bank.up_kind, bank.down_kind
     rows = len(order)
     if rows != len(x) * 8 or weights.numel() != rows:
         raise ValueError("expected exactly eight routes per input")
+    ws = workspace if workspace is not None else get_padded_workspace(x.device)
     with _stage(profiler, "layout", x.device):
-        u = _layout(counts, rows, up)
-        d = u if up == down else _layout(counts, rows, down)
+        u = build_padded_layout(counts, rows, up, native=native, workspace=ws, slot=0)
+        d = u if up == down else build_padded_layout(counts, rows, down, native=native, workspace=ws, slot=1)
         tok = order // 8
     if profiler is not None:
-        profiler.record_rows(rows, u[2], d[2], up_kind=up, down_kind=down)
+        profiler.record_rows(rows, u.m_pad, d.m_pad, up_kind=up, down_kind=down)
     with _stage(profiler, "gather_w13", x.device):
+        u_block = u.dst_row is None
+        u_out = (
+            ws.quant_buffers(u.m_pad, x.shape[1], x.shape[1] // 128 if u_block else 1, x.device)
+            if native is not None
+            else None
+        )
         if native is not None:
             lhs = native.gather(
-                x, tok, u[1], u[2], rotation if u[1] is not None else 0, u[1] is None
+                x,
+                tok,
+                u.dst_row,
+                u.m_pad,
+                rotation if not u_block else 0,
+                u_block,
+                pad_to_valid=u.pad_to_valid,
+                out=u_out,
             )
-        elif u[1] is None:
+        elif u_block:
             lhs = fused_ops.fused_gather_fp8_block128(x, tok)
         else:
-            lhs = fused_ops.fused_gather_fwht_pad_fp8_token(x, tok, u[1], u[2], rotation)
+            lhs = fused_ops.fused_gather_fwht_pad_fp8_token(x, tok, u.dst_row, u.m_pad, rotation)
     with _stage(profiler, "w13_gemm", x.device):
-        gu = _prepared(gemm, lhs, bank.up, bank.up_scale, u[0], up)
+        gu = _prepared(gemm, lhs, bank.up, bank.up_scale, u.ids, up)
     del lhs
-    # Symmetric policies keep the same padded layout across both GEMMs.
+    # Symmetric policies keep the same padded layout across both GEMMs, so we run
+    # SwiGLU7 + FWHT + FP8 quant ONLY on valid rows and zero padding rows cleanly.
     with _stage(profiler, "swiglu_w2", x.device):
-        src, dst = (None, None) if u is d else (u[1], d[1])
+        d_block = d.dst_row is None
+        d_rot = rotation if not d_block else 0
+        hidden_width = bank.up.shape[1] // 2
+        d_out = (
+            ws.quant_buffers(d.m_pad, hidden_width, hidden_width // 128 if d_block else 1, x.device)
+            if native is not None
+            else None
+        )
         if native is not None:
-            hidden = native.swiglu(
-                gu, d[1] is None, rotation if d[1] is not None else 0, src, dst, d[2]
+            if u is d and not d_block:
+                hidden = native.swiglu_valid(
+                    gu,
+                    False,
+                    d_rot,
+                    pad_to_src=d.pad_to_valid,
+                    same_layout=True,
+                    rows=d.m_pad,
+                    out=d_out,
+                )
+            elif u is d and d_block:
+                hidden = native.swiglu(gu, True, 0, None, None, d.m_pad, out=d_out)
+            elif not d_block and u.dst_row is None:
+                hidden = native.swiglu_valid(
+                    gu,
+                    False,
+                    d_rot,
+                    pad_to_src=d.pad_to_valid,
+                    same_layout=False,
+                    rows=d.m_pad,
+                    out=d_out,
+                )
+            else:
+                hidden = native.swiglu_valid(
+                    gu,
+                    d_block,
+                    d_rot,
+                    src=u.dst_row,
+                    dst=d.dst_row,
+                    rows=d.m_pad,
+                    out=d_out,
+                )
+        elif d_block:
+            hidden = fused_ops.fused_swiglu7_fp8_block128(
+                gu, interleaved=False, src_idx=None if u is d else u.dst_row
             )
-        elif d[1] is None:
-            hidden = fused_ops.fused_swiglu7_fp8_block128(gu, interleaved=False, src_idx=src)
         else:
-            hidden = fused_ops.fused_swiglu7_fwht_fp8_token(
-                gu, rotation, interleaved=False, pad_dst_idx=dst, M_pad=d[2]
+            src_rows = u.dst_row if (u is d or u.dst_row is not None) else None
+            hidden = fused_ops.swiglu7_fwht_quant_valid_rows(
+                gu,
+                d.dst_row,
+                d.m_pad,
+                rot_size=d_rot,
+                interleaved=False,
+                block=False,
+                src_rows=src_rows,
             )
     del gu
     with _stage(profiler, "w2_gemm", x.device):
-        y = _prepared(gemm, hidden, bank.down, bank.down_scale, d[0], down)
+        y = _prepared(gemm, hidden, bank.down, bank.down_scale, d.ids, down)
     del hidden
     with _stage(profiler, "combine", x.device):
         reverse = torch.empty_like(order)
-        idx = torch.arange(rows, device=x.device) if d[1] is None or native is None else d[1]
+        idx = torch.arange(rows, device=x.device) if d.dst_row is None or native is None else d.dst_row
         reverse.scatter_(0, order, idx)
         if native is not None:
             out = native.combine(y, reverse, weights)
         else:
             out = fused_ops.fused_unpad_weighted_combine(
-                y, d[1], tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
+                y, d.dst_row, tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
             )
     return out
 
