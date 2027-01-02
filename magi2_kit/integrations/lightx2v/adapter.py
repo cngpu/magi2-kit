@@ -35,6 +35,10 @@ def logical_shapes(shapes, recipe):
     return shapes
 
 
+def _is_ep_sharded(dst, ep_suffixes):
+    return dst.removesuffix("_scale").endswith(ep_suffixes)
+
+
 def _merge_unit_lora(lora, raw, src_to_dst, unit):
     targets = [src for src in src_to_dst if lora.has_target(src)]
     if not targets:
@@ -71,14 +75,19 @@ class LoraOnlyAdapter:
         self.lora = lora
 
     def prepare(self, units, unit_names, ep_suffixes, stack):
+        unit_names = list(unit_names)
         self.lora.reset()
-        for unit in unit_names:
+        if not unit_names:
+            self.lora.verify_all_applied()
+            return
+        last_idx = len(unit_names) - 1
+        for idx, unit in enumerate(unit_names):
             raw = {}
             src_to_dst = {}
             for path, pairs in units[unit].items():
                 with safe_open(path, framework="pt", device="cpu") as f:
                     for src, dst in pairs:
-                        if dst.endswith(ep_suffixes) and self.rows is not None:
+                        if _is_ep_sharded(dst, ep_suffixes) and self.rows is not None:
                             if self.lora.tracks_key(src):
                                 raise ValueError(f"cannot apply LoRA to EP-sharded tensor {src}")
                             start, end = self.rows
@@ -88,8 +97,9 @@ class LoraOnlyAdapter:
                             if self.lora.tracks_key(src):
                                 src_to_dst[src] = dst
             _merge_unit_lora(self.lora, raw, src_to_dst, unit)
+            if idx == last_idx:
+                self.lora.verify_all_applied()
             yield raw
-        self.lora.verify_all_applied()
 
     def pack(self, block_idx, raw):
         return None
@@ -108,10 +118,15 @@ class ResidentAdapter:
         self.lora = lora
 
     def prepare(self, units, unit_names, ep_suffixes, stack):
+        unit_names = list(unit_names)
         if self.lora is not None:
             self.lora.reset()
+            if not unit_names:
+                self.lora.verify_all_applied()
+                return
         start, end = self.rows
-        for unit in unit_names:
+        last_idx = len(unit_names) - 1
+        for idx, unit in enumerate(unit_names):
             raw = {}
             src_to_dst = {}
             layer = unit.split(".")[-1]
@@ -129,7 +144,7 @@ class ResidentAdapter:
                                 lo, hi = (a, b) if root.endswith("_fp8") else (start - a, end - b)
                             if hi > lo:
                                 self.pending[src.rsplit(".", 1)[1]] = f.get_slice(src)[lo:hi]
-                        elif dst.endswith(ep_suffixes):
+                        elif _is_ep_sharded(dst, ep_suffixes):
                             if self.lora is not None and self.lora.tracks_key(src):
                                 raise ValueError(f"cannot apply LoRA to EP-sharded tensor {src}")
                             raw[dst] = f.get_slice(src)[start:end]
@@ -139,9 +154,9 @@ class ResidentAdapter:
                                 src_to_dst[src] = dst
             if self.lora is not None:
                 _merge_unit_lora(self.lora, raw, src_to_dst, unit)
+                if idx == last_idx:
+                    self.lora.verify_all_applied()
             yield raw
-        if self.lora is not None:
-            self.lora.verify_all_applied()
 
     def pack(self, block_idx, raw):
         if not self.pending:

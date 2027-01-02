@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 _FLOAT_DTYPES = {"BF16", "F16", "F32", "F64"}
+_MAX_SAFETENSORS_HEADER_BYTES = 100 * 1024 * 1024
 
 
 def resolve_lora_path(path: str | Path) -> Path:
@@ -31,10 +33,15 @@ def resolve_lora_path(path: str | Path) -> Path:
 
 def _read_safetensors_header(path: Path) -> tuple[dict[str, dict], dict[str, str]]:
     with path.open("rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
         raw_len = f.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"{path}: truncated safetensors header length")
         header_len = struct.unpack("<Q", raw_len)[0]
+        if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+            raise ValueError(
+                f"{path}: invalid safetensors header length {header_len} (file size {file_size})"
+            )
         raw_hdr = f.read(header_len)
         if len(raw_hdr) != header_len:
             raise ValueError(f"{path}: truncated safetensors header")
@@ -202,7 +209,18 @@ class LoraSpec:
     def summary(self) -> dict[str, object]:
         return {
             "path": str(self.path),
+            "file": self.path.name,
             "scale": self.lora_scale,
+            "lora_scale": self.lora_scale,
+            "meta_scale": self.meta_scale,
+            "effective_scale": self.effective_scale,
+            "targets": len(self.targets),
+        }
+
+    def public_summary(self) -> dict[str, object]:
+        return {
+            "file": self.path.name,
+            "lora_scale": self.lora_scale,
             "meta_scale": self.meta_scale,
             "effective_scale": self.effective_scale,
             "targets": len(self.targets),
@@ -281,7 +299,7 @@ class LoraAdapter:
         delta = self._compute_delta(target)
         if weight.device.type != "cpu":
             delta = delta.to(weight.device)
-        merged = weight.float().add_(delta, alpha=target.scale).to(weight.dtype)
+        merged = torch.add(weight.float(), delta, alpha=target.scale).to(weight.dtype)
         del delta
         self.applied_targets.add(base_key)
         return merged

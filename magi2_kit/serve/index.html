@@ -101,7 +101,7 @@ a{color:var(--accent);text-decoration:none}#error{color:#ffc2a4}#error:empty,[hi
 <script>
 const el=id=>document.getElementById(id), form=el("form"), f=form.elements;
 const labels={queued:"排队中", running:"生成中", completed:"已完成",failed:"失败",loading:"加载中",ready:"模型就绪",draining:"停止接单"};
-let selected=null,defaults=null,polling=false;
+let selected=null,defaults=null,defaultSteps=16,taylorSchedule=[5,8,11,14],polling=false;
 const jobs=new Map();
 function uploads(){
  for(const input of [f.first_frame,f.references]){
@@ -116,7 +116,9 @@ function modes(){
  if(f.progressive_resolution.checked){
  f.resolution.value="720p";f.fps.value="25";f.infer_steps.value="16";f.taylor_cache.checked=false;
  }
- const lowSteps=(f.infer_steps.valueAsNumber||16)<=14;
+ const steps=Number.isFinite(f.infer_steps.valueAsNumber)?f.infer_steps.valueAsNumber:defaultSteps;
+ const minSteps=taylorSchedule.length?Math.max(...taylorSchedule)+1:0;
+ const lowSteps=minSteps>0&&steps<minSteps;
  if(lowSteps)f.taylor_cache.checked=false;
  f.resolution.disabled=f.fps.disabled=f.infer_steps.disabled=f.progressive_resolution.checked;
  f.taylor_cache.disabled=f.progressive_resolution.checked||lowSteps;
@@ -142,7 +144,7 @@ async function refresh(){
  el("health").textContent=labels[state.model]||state.model;
  el("dot").classList.toggle("ready",["running","ready"].includes(state.model));
  el("length").textContent="全机等待 "+state.queue_length;
- if(defaults===null){defaults=state.taylor_skip_steps;f.infer_steps.value=state.infer_steps||16;f.taylor_cache.checked=!!defaults.length;el("schedule").textContent="跳过 "+(defaults.length||4)+" 步";modes()}
+ if(defaults===null){defaults=state.taylor_skip_steps;defaultSteps=state.infer_steps||16;taylorSchedule=state.default_taylor_skip_steps?.length?state.default_taylor_skip_steps:(defaults.length?defaults:[5,8,11,14]);f.infer_steps.value=defaultSteps;f.taylor_cache.checked=!!defaults.length;el("schedule").textContent="跳过 "+taylorSchedule.length+" 步";modes()}
  for(const [id,job] of jobs){
  if(!["queued","running"].includes(job.status))continue;
  const info=await request("/api/jobs/"+id);

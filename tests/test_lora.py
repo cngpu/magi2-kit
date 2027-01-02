@@ -1,4 +1,5 @@
 import json
+import struct
 import subprocess
 from http.client import HTTPConnection
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import save_file
 from test_convert import DOWN, GATE, UP
 
@@ -164,6 +166,15 @@ def test_3d_and_2d_bf16_merge_matches_reference(tmp_path):
     zero_adapter = LoraAdapter(lora_path, lora_scale=0.0)
     assert torch.equal(zero_adapter.apply_to_bf16(p_qkv + ".weight", w_qkv), w_qkv)
 
+    # FP32 input is never mutated in place by apply_to_bf16.
+    w_fp32 = torch.randn(64, 64, dtype=torch.float32)
+    w_fp32_before = w_fp32.clone()
+    fp32_adapter = LoraAdapter(lora_path, lora_scale=user_scale)
+    out_fp32 = fp32_adapter.apply_to_bf16(p_split + ".weight", w_fp32)
+    ref_fp32 = w_fp32_before + eff_scale * torch.matmul(b_split.float(), a_split.float())
+    assert torch.equal(w_fp32, w_fp32_before)
+    assert out_fp32.dtype == torch.float32 and torch.allclose(out_fp32, ref_fp32)
+
 
 def test_fp8_channel_roundtrip_accuracy(tmp_path):
     torch.manual_seed(11)
@@ -246,6 +257,17 @@ def test_lora_rejections_and_unapplied_detection(tmp_path):
     save_file({"block.layers.2.attention.linear_qkv.lora_A.weight": torch.randn(1, 8, 32)}, p_orphan)
     with pytest.raises(ValueError, match="incomplete LoRA pair"):
         LoraSpec.from_path(p_orphan)
+
+    # Reject malformed safetensors header lengths before reading header bytes.
+    for name, hdr_len, body in (
+        ("zero_hdr.safetensors", 0, b"{}"),
+        ("huge_hdr.safetensors", 100 * 1024 * 1024 + 1, b"{}"),
+        ("past_eof.safetensors", 4096, b"{}"),
+    ):
+        bad_file = tmp_path / name
+        bad_file.write_bytes(struct.pack("<Q", hdr_len) + body)
+        with pytest.raises(ValueError, match="invalid safetensors header length"):
+            LoraSpec.from_path(bad_file)
 
     # Reject base weight shape mismatch and unapplied target detection.
     p_ok = _make_lora_file(
@@ -369,7 +391,8 @@ def test_resident_adapter_e2e_bf16_and_fp8_backbone(tmp_path):
     assert "blocks.2.mlp.moe_mlp.experts.w13_weight" in packed_bb
     assert len(lora_fp8.applied_targets) == len(dense)
 
-    # 3. hooks(...) propagates lora to ResidentAdapter, and missing target raises at end of prepare().
+    # 3. hooks(...) propagates lora to ResidentAdapter, and missing target raises on the
+    #    exact len(unit_names)-th next(gen) call (matching LightX2V stream_magi2_units).
     extra_lora = _make_lora_file(
         tmp_path / "extra_missing.safetensors",
         {
@@ -386,29 +409,63 @@ def test_resident_adapter_e2e_bf16_and_fp8_backbone(tmp_path):
 
     io = SimpleNamespace(checkpoint_shapes=lambda path: {})
     mod = SimpleNamespace(magi2_mh_moe_ranked_op=object())
+    two_units = {"blocks.0": {}, **units_fp4}
+    two_unit_names = ["blocks.0", unit]
     with hooks(Model, io, [mod], recipe_fp4, None, False, lora=LoraAdapter(extra_lora)):
         inst = Model()._checkpoint_adapter()
         assert isinstance(inst, ResidentAdapter) and inst.lora is not None
+        gen = inst.prepare(two_units, two_unit_names, (".router.weight",), None)
+        assert next(gen) == {}
         with pytest.raises(ValueError, match="LoRA merge incomplete"):
-            list(inst.prepare(units_fp4, [unit], (".router.weight",), None))
+            next(gen)
+
+        # Empty unit_names still runs verify_all_applied().
+        empty_gen = inst.prepare({}, [], (".router.weight",), None)
+        with pytest.raises(ValueError, match="LoRA merge incomplete"):
+            next(empty_gen)
 
 
-def test_lora_only_adapter_native_fp8_path(tmp_path):
+def test_lora_only_adapter_native_fp8_path_and_ep_scale_slicing(tmp_path):
     dense, lora_pairs, lora_path = _build_synthetic_layer2_checkpoint(tmp_path)
     (full_fp8_dir,) = convert(
         tmp_path, tmp_path / "variants_full", [Policy("full-fp8-channel", heads=2, experts=4)]
     )
-    unit, units = _units_for_layer2(full_fp8_dir)
+    weight_map = json.loads((full_fp8_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    unit = "blocks.2"
+    ep_map = {
+        UP: "blocks.2.mlp.moe_mlp.experts.w13_weight",
+        UP + "_scale": "blocks.2.mlp.moe_mlp.experts.w13_weight_scale",
+        DOWN: "blocks.2.mlp.moe_mlp.experts.w2",
+        DOWN + "_scale": "blocks.2.mlp.moe_mlp.experts.w2_scale",
+        GATE: "blocks.2.mlp.moe_mlp.router.weight",
+    }
+    units = {unit: {}}
+    for src, filename in weight_map.items():
+        dst = ep_map.get(src, src.replace("block.layers.2.", "blocks.2."))
+        units[unit].setdefault(str(full_fp8_dir / filename), []).append((src, dst))
+
+    ep_suffixes = (".router.weight", ".experts.w13_weight", ".experts.w2")
 
     class Model:
-        shard = SimpleNamespace(row_range=(0, 4))
+        shard = SimpleNamespace(row_range=(4, 8))
 
     adapter = LoraAdapter(lora_path, lora_scale=1.0)
     with lora_hooks(Model, adapter):
         loader = Model()._checkpoint_adapter()
         assert isinstance(loader, LoraOnlyAdapter)
-        raw = list(loader.prepare(units, [unit], (".router.weight", "W_gate_up", "W_down"), None))[0]
+        gen = loader.prepare(units, [unit], ep_suffixes, None)
+        raw = next(gen)
         assert loader.pack(2, raw) is None
+
+    # Verify non-zero EP rank [4:8] sliced BOTH expert weights AND expert scales + router.
+    for src, dst in ep_map.items():
+        shard_path = full_fp8_dir / weight_map[src]
+        with safe_open(str(shard_path), framework="pt", device="cpu") as f:
+            expected_slice = f.get_slice(src)[4:8]
+        assert raw[dst].shape == expected_slice.shape
+        assert raw[dst].shape[0] == 4
+        assert torch.equal(raw[dst].view(torch.uint8), expected_slice.view(torch.uint8))
+
     for src, w_base in dense.items():
         dst = src.replace("block.layers.2.", "blocks.2.")
         got = raw[dst].float() * raw[dst + "_scale"].float()
@@ -416,6 +473,26 @@ def test_lora_only_adapter_native_fp8_path(tmp_path):
         ref = w_base.float() + 0.25 * torch.bmm(b.float(), a.float()).reshape(w_base.shape)
         assert (got - ref).norm() / ref.norm() < 0.04
         assert F.cosine_similarity(got.flatten(), ref.flatten(), dim=0) > 0.999
+
+    # Negative test: exact len(unit_names) next(gen) calls trigger verify_all_applied() on last unit.
+    extra_lora = _make_lora_file(
+        tmp_path / "lora_only_missing.safetensors",
+        {
+            **lora_pairs,
+            "block.layers.99.attention.linear_qkv": (torch.randn(1, 8, 64), torch.randn(1, 96, 8)),
+        },
+        metadata={"scale": "0.25"},
+    )
+    two_units = {"blocks.0": {}, **units}
+    loader_missing = LoraOnlyAdapter((4, 8), LoraAdapter(extra_lora))
+    gen_missing = loader_missing.prepare(two_units, ["blocks.0", unit], ep_suffixes, None)
+    assert next(gen_missing) == {}
+    with pytest.raises(ValueError, match="LoRA merge incomplete"):
+        next(gen_missing)
+
+    empty_gen = loader_missing.prepare({}, [], ep_suffixes, None)
+    with pytest.raises(ValueError, match="LoRA merge incomplete"):
+        next(empty_gen)
 
 
 def test_cli_dry_run_lora_steps_and_taylor_guards(tmp_path, capsys, monkeypatch):
@@ -450,11 +527,13 @@ def test_cli_dry_run_lora_steps_and_taylor_guards(tmp_path, capsys, monkeypatch)
     assert out["config"]["taylor_skip_steps"] == []
     assert "video_shift" not in out["config"] and "audio_shift" not in out["config"]
     assert out["profile"]["lora"]["path"] == str(lora_file.resolve())
+    assert out["profile"]["lora"]["file"] == lora_file.name
     assert out["profile"]["lora"]["scale"] == pytest.approx(0.8)
+    assert out["profile"]["lora"]["lora_scale"] == pytest.approx(0.8)
     assert out["profile"]["lora"]["effective_scale"] == pytest.approx(0.2)
     assert out["profile"]["lora"]["targets"] == 1
 
-    # Dry-run serve with --lora and --steps 6.
+    # Dry-run serve with --lora and --steps 6 (server metadata strips full filesystem path).
     assert (
         main(
             [
@@ -474,7 +553,62 @@ def test_cli_dry_run_lora_steps_and_taylor_guards(tmp_path, capsys, monkeypatch)
     assert srv["config"]["request_defaults"]["infer_steps"] == 6
     assert srv["config"]["taylor_skip_steps"] == []
     assert srv["profile"]["server"]["default_steps"] == 6
-    assert srv["profile"]["server"]["lora"]["path"] == str(lora_file.resolve())
+    assert srv["profile"]["lora"]["path"] == str(lora_file.resolve())
+    assert srv["profile"]["server"]["lora"] == {
+        "file": lora_file.name,
+        "lora_scale": pytest.approx(1.0),
+        "meta_scale": pytest.approx(0.25),
+        "effective_scale": pytest.approx(0.25),
+        "targets": 1,
+    }
+    assert "path" not in srv["profile"]["server"]["lora"]
+
+    # Explicit --steps 6 --taylor-skip-steps 3,5 is valid in CLI, and profile Taylor at 16 steps
+    # is preserved even when --lora is passed (only dropped when steps make it incompatible).
+    assert (
+        main(
+            [
+                "infer",
+                "--profile",
+                "s5000-4x-720p",
+                "--steps",
+                "6",
+                "--taylor-skip-steps",
+                "3,5",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["config"]["taylor_skip_steps"] == [3, 5]
+
+    import magi2_kit.integrations.lightx2v as lx2v
+
+    orig_load_profile = lx2v.load_profile
+    monkeypatch.setattr(
+        lx2v, "load_profile", lambda name: {**orig_load_profile(name), "taylor_cache": True}
+    )
+    assert (
+        main(["infer", "--profile", "s5000-4x-720p", "--lora", str(lora_file), "--dry-run"]) == 0
+    )
+    assert json.loads(capsys.readouterr().out)["config"]["taylor_skip_steps"] == [5, 8, 11, 14]
+    assert (
+        main(
+            [
+                "infer",
+                "--profile",
+                "s5000-4x-720p",
+                "--lora",
+                str(lora_file),
+                "--steps",
+                "6",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["config"]["taylor_skip_steps"] == []
+    monkeypatch.setattr(lx2v, "load_profile", orig_load_profile)
 
     # Safety guards: conflicting options rejected clearly.
     with pytest.raises(ValueError, match="--lora-scale requires --lora"):
@@ -532,11 +666,21 @@ def test_cli_dry_run_lora_steps_and_taylor_guards(tmp_path, capsys, monkeypatch)
             ]
         )
 
-    # Taylor auto-disable for inherited defaults at low steps.
+    # Taylor unified compatibility rules (compatible_default & resolve).
+    assert taylor.DEFAULT_STEPS == 16
+    assert taylor.compatible_default([5, 8, 11, 14], 6) == []
+    assert taylor.compatible_default([5, 8, 11, 14], 15) == [5, 8, 11, 14]
+    assert taylor.compatible_default([3, 5], 6) == [3, 5]
+    assert taylor.compatible_default([3, 5], 5) == []
+    assert taylor.compatible_default([4], 5) == [4]
+    assert taylor.compatible_default([4], 3) == []
     assert taylor.resolve({"infer_steps": 6}, [5, 8, 11, 14]) == []
-    assert taylor.resolve({"infer_steps": 5}, [4]) == []
+    assert taylor.resolve({"infer_steps": 6}, [3, 5]) == [3, 5]
+    assert taylor.resolve({"infer_steps": 5}, [4]) == [4]
+    assert taylor.resolve({"infer_steps": 3}, [4]) == []
     assert taylor.resolve({"infer_steps": 10}, [5, 8, 11, 14]) == []
     assert taylor.resolve({"infer_steps": 10}, [4, 8]) == [4, 8]
+    assert taylor.resolve({"infer_steps": 6, "taylor_skip_steps": [3, 5]}, []) == [3, 5]
     with pytest.raises(ValueError, match="Taylor steps"):
         taylor.resolve({"infer_steps": 6, "taylor_skip_steps": [5, 8]}, [])
 
@@ -594,10 +738,16 @@ def test_batch_and_serve_steps_and_lora(tmp_path):
     # Default Taylor [5,8,11,14] is auto-disabled for steps 6, 4, and 8.
     assert [r["taylor_skip_steps"] for r in rows] == [[], [], []]
 
-    # HTTP serve endpoint with default_steps=6 and lora summary.
+    # Compatible default [3, 5] at steps=6 is preserved in Batch (matching CLI & HTTP),
+    # while incompatible steps=4 drops it cleanly and steps=8 keeps [3, 5].
+    rows_compat = read_requests(batch_file, [3, 5], default_steps=6)
+    assert [r["taylor_skip_steps"] for r in rows_compat] == [[3, 5], [], [3, 5]]
+
+    # HTTP serve endpoint with default_steps=6 and lora summary (path must never leak in /health).
     lora_summary = {
-        "path": "/models/lora.safetensors",
+        "path": "/secret/models/lora.safetensors",
         "scale": 1.0,
+        "meta_scale": 0.25,
         "effective_scale": 0.25,
         "targets": 288,
     }
@@ -607,17 +757,35 @@ def test_batch_and_serve_steps_and_lora(tmp_path):
         port = srv.server_port
         status, html = _http_request(port, "/")
         assert status == 200 and b'name="infer_steps"' in html
+        assert b"default_taylor_skip_steps" in html and b"<=14" not in html
 
         status, health = _http_request(port, "/health")
         assert status == 200
         assert health["infer_steps"] == 6
-        assert health["lora"] == lora_summary
+        assert health["taylor_skip_steps"] == []
+        assert health["default_taylor_skip_steps"] == [5, 8, 11, 14]
+        assert health["lora"] == {
+            "file": "lora.safetensors",
+            "lora_scale": 1.0,
+            "meta_scale": 0.25,
+            "effective_scale": 0.25,
+            "targets": 288,
+        }
+        assert "path" not in health["lora"]
 
         # Default steps=6 applied when omitted.
         status, info = _http_request(port, "/api/jobs", {"prompt": "fast 6-step"})
         assert status == 202
         _, job = srv.jobs.take()
         assert job["infer_steps"] == 6 and job["taylor_skip_steps"] == []
+
+        # Explicit compatible taylor_skip_steps=[3, 5] at 6 steps succeeds in HTTP.
+        status, _ = _http_request(
+            port, "/api/jobs", {"prompt": "6-step taylor", "steps": 6, "taylor_skip_steps": [3, 5]}
+        )
+        assert status == 202
+        _, job = srv.jobs.take()
+        assert job["infer_steps"] == 6 and job["taylor_skip_steps"] == [3, 5]
 
         # Per-request "steps" alias works and normalizes to infer_steps.
         status, info = _http_request(port, "/api/jobs", {"prompt": "4-step", "steps": 4})
@@ -645,6 +813,20 @@ def test_batch_and_serve_steps_and_lora(tmp_path):
             {"prompt": "bad taylor bool", "steps": 6, "taylor_cache": True},
         ):
             assert _http_request(port, "/api/jobs", bad)[0] == 400
+
+    # HTTP serve with --steps 6 --taylor-skip-steps 3,5 preserves [3, 5] on default requests.
+    with listen("127.0.0.1", 0, tmp_path, "s5000-4x-720p", [3, 5], default_steps=6) as srv6:
+        port6 = srv6.server_port
+        status, health6 = _http_request(port6, "/health")
+        assert status == 200
+        assert health6["taylor_skip_steps"] == [3, 5]
+        assert health6["default_taylor_skip_steps"] == [3, 5]
+        assert _http_request(port6, "/api/jobs", {"prompt": "inherit 3,5"})[0] == 202
+        _, job = srv6.jobs.take()
+        assert job["infer_steps"] == 6 and job["taylor_skip_steps"] == [3, 5]
+        assert _http_request(port6, "/api/jobs", {"prompt": "drop for 4", "steps": 4})[0] == 202
+        _, job = srv6.jobs.take()
+        assert job["infer_steps"] == 4 and job["taylor_skip_steps"] == []
 
 
 def test_run_worker_wires_lora_and_fp8_missing_scale_fails(tmp_path, monkeypatch):

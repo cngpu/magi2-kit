@@ -37,7 +37,7 @@ def run_worker(profile, cfg, infer):
     if lora_cfg:
         from .lora import LoraAdapter
 
-        lora = LoraAdapter(lora_cfg["path"], lora_scale=lora_cfg["scale"])
+        lora = LoraAdapter(lora_cfg["path"], lora_scale=lora_cfg.get("lora_scale", lora_cfg["scale"]))
     if profile["backend"] != "musa_mp31" or profile["policy"] == "full-fp8-channel":
         if lora is None:
             return infer()

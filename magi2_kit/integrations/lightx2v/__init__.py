@@ -221,8 +221,10 @@ def run(args):
         raise ValueError("--lora-scale must be a finite number")
     if args.lora is None and args.lora_scale != 1.0:
         raise ValueError("--lora-scale requires --lora")
+    lora_spec = None
     if args.lora is not None:
-        profile["lora"] = LoraSpec.from_path(args.lora, lora_scale=args.lora_scale).summary()
+        lora_spec = LoraSpec.from_path(args.lora, lora_scale=args.lora_scale)
+        profile["lora"] = lora_spec.summary()
     if args.steps is not None and args.steps < 1:
         raise ValueError("--steps must be a positive integer")
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
@@ -238,7 +240,11 @@ def run(args):
                 raise ValueError("--infer_steps must be a positive integer")
     if args.steps is not None and extra_steps is not None and args.steps != extra_steps:
         raise ValueError("conflicting --steps and --infer_steps")
-    steps = args.steps if args.steps is not None else (extra_steps if extra_steps is not None else 16)
+    steps = (
+        args.steps
+        if args.steps is not None
+        else (extra_steps if extra_steps is not None else taylor.DEFAULT_STEPS)
+    )
     progressive = any(
         x == "--progressive_resolution"
         or (
@@ -247,8 +253,11 @@ def run(args):
         )
         for x in extra
     )
-    if progressive and steps != 16:
-        raise ValueError("progressive_resolution requires 16 steps (incompatible with --steps != 16)")
+    if progressive and steps != taylor.DEFAULT_STEPS:
+        raise ValueError(
+            f"progressive_resolution requires {taylor.DEFAULT_STEPS} steps "
+            f"(incompatible with --steps != {taylor.DEFAULT_STEPS})"
+        )
     if args.steps is not None:
         cfg.setdefault("request_defaults", {})["infer_steps"] = args.steps
     if args.serving:
@@ -260,24 +269,16 @@ def run(args):
             "output_dir": str(args.output_dir.resolve()),
             "profile": args.profile,
             "default_steps": steps,
-            **({"lora": profile["lora"]} if "lora" in profile else {}),
+            **({"lora": lora_spec.public_summary()} if lora_spec is not None else {}),
         }
+    profile_taylor = {k: profile[k] for k in ("taylor_cache", "taylor_skip_steps") if k in profile}
+    profile_default = taylor.resolve(profile_taylor, []) if profile_taylor else []
+    cli_taylor = {"infer_steps": steps, "progressive_resolution": progressive}
     if args.taylor_cache:
-        cfg["taylor_skip_steps"] = taylor.schedule(list(taylor.DEFAULT), steps)
+        cli_taylor["taylor_cache"] = True
     elif args.taylor_skip_steps is not None:
-        cfg["taylor_skip_steps"] = taylor.schedule(args.taylor_skip_steps, steps)
-    else:
-        profile_taylor = {
-            k: profile[k] for k in ("taylor_cache", "taylor_skip_steps") if k in profile
-        }
-        if profile_taylor and (steps <= 6 or args.lora is not None):
-            cfg["taylor_skip_steps"] = []
-        elif profile_taylor:
-            cfg["taylor_skip_steps"] = taylor.resolve({**profile_taylor, "infer_steps": steps}, [])
-        else:
-            cfg["taylor_skip_steps"] = []
-    if progressive and cfg["taylor_skip_steps"]:
-        raise ValueError("LightX2V disables Taylor during progressive resolution")
+        cli_taylor["taylor_skip_steps"] = args.taylor_skip_steps
+    cfg["taylor_skip_steps"] = taylor.resolve(cli_taylor, profile_default)
     jobs = None
     if args.requests_json:
         from .batch import read_requests

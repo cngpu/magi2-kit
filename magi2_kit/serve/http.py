@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..integrations.lightx2v.batch import normalize, validate_schema
+from ..integrations.lightx2v.taylor import DEFAULT as TAYLOR_DEFAULT, DEFAULT_STEPS
 
 MAX_BODY = 128 * 1024**2
 KINDS = {
@@ -115,14 +116,34 @@ def decode_request(content_type, data):
     return fields, uploads
 
 
+def _public_lora(lora):
+    if not lora:
+        return None
+    out = {}
+    if "file" in lora:
+        out["file"] = Path(str(lora["file"])).name
+    elif "path" in lora:
+        out["file"] = Path(str(lora["path"])).name
+    if "lora_scale" in lora:
+        out["lora_scale"] = lora["lora_scale"]
+    elif "scale" in lora:
+        out["lora_scale"] = lora["scale"]
+    for key in ("meta_scale", "effective_scale", "targets"):
+        if key in lora:
+            out[key] = lora[key]
+    return out
+
+
 class Jobs:
-    def __init__(self, output, uploads, profile, default, schemas=None, default_steps=16, lora=None):
+    def __init__(
+        self, output, uploads, profile, default, schemas=None, default_steps=DEFAULT_STEPS, lora=None
+    ):
         if type(default_steps) is not int or default_steps < 1:
             raise ValueError("default_steps must be a positive integer")
         self.output, self.uploads, self.profile = output, uploads, profile
         self.default, self.schemas = default, schemas
         self.default_steps = default_steps
-        self.lora = lora
+        self.lora = _public_lora(lora)
         self.pending = queue.Queue(maxsize=16)
         self.lock = threading.Lock()
         self.records = {}
@@ -142,6 +163,7 @@ class Jobs:
                 "model": "draining" if self.stopping else self.model,
                 "queue_length": self.pending.qsize(),
                 "taylor_skip_steps": self.default,
+                "default_taylor_skip_steps": self.default or list(TAYLOR_DEFAULT),
                 "infer_steps": self.default_steps,
                 **({"lora": self.lora} if self.lora else {}),
             }
@@ -186,7 +208,9 @@ class Jobs:
                 if sum(kind + "_path" in ref for ref in refs) > limit:
                     raise ValueError("too many references")
             job = normalize(
-                job, self.default, default_steps=None if self.default_steps == 16 else self.default_steps
+                job,
+                self.default,
+                default_steps=None if self.default_steps == DEFAULT_STEPS else self.default_steps,
             )
             if self.schemas:
                 job = validate_schema(job, self.schemas)
@@ -366,7 +390,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def listen(host, port, output_dir, profile, default, schemas=None, default_steps=16, lora=None):
+def listen(
+    host, port, output_dir, profile, default, schemas=None, default_steps=DEFAULT_STEPS, lora=None
+):
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (

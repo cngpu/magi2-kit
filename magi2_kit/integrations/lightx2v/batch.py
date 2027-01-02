@@ -6,7 +6,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
-from .taylor import resolve
+from .taylor import DEFAULT_STEPS, resolve
 
 _FIELDS = {
     "taylor_skip_steps",
@@ -74,7 +74,7 @@ def normalize(job, default, default_steps=None):
     for key in ("seed", "infer_steps"):
         if key in job and type(job[key]) is not int:
             raise ValueError(f"{key} must be an integer")
-    if job.get("infer_steps", 16) < 1:
+    if job.get("infer_steps", DEFAULT_STEPS) < 1:
         raise ValueError("infer_steps must be positive")
     for key in ("generate_audio", "progressive_resolution"):
         if key in job and type(job[key]) is not bool:
@@ -87,9 +87,9 @@ def normalize(job, default, default_steps=None):
     if job.get("progressive_resolution") and (
         job.get("resolution", "720p") != "720p"
         or job.get("fps", 25) != 25
-        or job.get("infer_steps", 16) != 16
+        or job.get("infer_steps", DEFAULT_STEPS) != DEFAULT_STEPS
     ):
-        raise ValueError("progressive_resolution requires 720p, 25 fps and 16 steps")
+        raise ValueError(f"progressive_resolution requires 720p, 25 fps and {DEFAULT_STEPS} steps")
     refs = job.get("reference_groups", [])
     if not isinstance(refs, str) and not (
         isinstance(refs, list) and all(isinstance(r, dict) for r in refs)
