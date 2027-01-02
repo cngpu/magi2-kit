@@ -7,8 +7,9 @@ from unittest.mock import patch
 import torch
 from safetensors import safe_open
 
+from ...backends.musa_mp31.sparse_attn import SparseStepState, bsa_attention
 from ...quantize.policy import EXPERT
-from .decode import DecodeGuard, decode_hooks
+from .decode import HEADROOM, DecodeGuard, decode_hooks
 from .streaming import Bank, ExpertStream, Layer
 
 
@@ -178,16 +179,31 @@ def _routed(tokens, gate, bias, layer, backend, a8, stats=None):
 
 @contextmanager
 def hooks(
-    model, io, modules, recipe, backend, a8, *, sage=False, resident=None, runner_cls=None, stats=None
+    model,
+    io,
+    modules,
+    recipe,
+    backend,
+    a8,
+    *,
+    sage=False,
+    sparse_attn=None,
+    resident=None,
+    runner_cls=None,
+    scheduler_cls=None,
+    stats=None,
+    headroom=None,
 ):
     """Scoped changes to the current torchrun worker, restored on all exit paths."""
     registry = {}
-    guard = DecodeGuard(registry)
+    guard = DecodeGuard(registry, headroom=HEADROOM if headroom is None else headroom)
     stream = None
     channel_layer = None
     kernels = modules[0]
     original_flash = getattr(kernels, "_flash_with_sinks", None)
     original_route = getattr(kernels, "_route_tokens_torch", None)
+    sparse_enabled = sparse_attn is not None and sparse_attn.enabled
+    step_state = SparseStepState() if sparse_enabled else None
 
     def route(
         tokens,
@@ -229,12 +245,28 @@ def hooks(
         return result
 
     def flash(q, k, v, sinks, used_tokens, softmax_scale):
-        from mate import sage_attn_quantized
+        if sparse_enabled:
+            out = bsa_attention(
+                q,
+                k,
+                v,
+                sinks,
+                used_tokens,
+                softmax_scale,
+                config=sparse_attn,
+                step_state=step_state,
+            )
+            if out is not None:
+                return out
+        if sage:
+            from mate import sage_attn_quantized
 
-        from ...backends.musa_mp31 import sage_attention
+            from ...backends.musa_mp31 import sage_attention
 
-        out = sage_attention(sage_attn_quantized, q, k, v, sinks, used_tokens, softmax_scale)
-        return original_flash(q, k, v, sinks, used_tokens, softmax_scale) if out is None else out
+            out = sage_attention(sage_attn_quantized, q, k, v, sinks, used_tokens, softmax_scale)
+            if out is not None:
+                return out
+        return original_flash(q, k, v, sinks, used_tokens, softmax_scale)
 
     original_ops = [mod.magi2_mh_moe_ranked_op for mod in modules]
 
@@ -319,10 +351,12 @@ def hooks(
 
             stack.enter_context(patch.object(transformer, "run_block", block))
             stack.callback(lambda: stream.close() if stream is not None else None)
-        if sage:
+        if sage or sparse_enabled:
             if original_flash is None:
                 raise RuntimeError("LightX2V sink attention ABI changed")
             stack.enter_context(patch.object(kernels, "_flash_with_sinks", flash))
+        if sparse_enabled and (runner_cls is not None or scheduler_cls is not None):
+            stack.enter_context(step_state.observe(runner_cls, scheduler_cls))
         if original_route is not None:
             stack.enter_context(patch.object(kernels, "_route_tokens_torch", route))
         if runner_cls is not None:

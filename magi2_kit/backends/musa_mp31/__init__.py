@@ -5,6 +5,7 @@ import torch
 from ..base import quantize_activations_fp8
 from ..musa import MusaBackend
 from . import fused_ops
+from .sparse_attn import SparseAttnConfig, SparseStepState, bsa_attention
 
 ALIGN = {"fp4_g32": 256, "int4_g128": 128, "fp8_block128": 1}
 

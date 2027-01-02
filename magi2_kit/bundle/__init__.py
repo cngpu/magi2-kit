@@ -27,7 +27,7 @@ def export(profile, output, weights=None):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         out = Path(tmp) / "bundle"
         kit = out / "magi2_kit"
-        for file in (*src.rglob("*.py"), *src.rglob("*.mu"), *src.rglob("*.html")):
+        for file in (*src.rglob("*.py"), *src.rglob("*.mu"), *src.rglob("*.muh"), *src.rglob("*.html")):
             dest = kit / file.relative_to(src)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, dest)

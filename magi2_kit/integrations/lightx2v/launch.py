@@ -40,6 +40,7 @@ def run_worker(profile, cfg, infer):
     from lightx2v.models.runners.magi2.magi2_runner import Magi2Runner
 
     from ...backends import MusaMp31Backend, TorchBackend
+    from ...backends.musa_mp31.sparse_attn import SparseAttnConfig
     from ...formats import BACKBONE
     from .adapter import fp8_backbone, hooks
 
@@ -65,6 +66,14 @@ def run_worker(profile, cfg, infer):
             fused_moe=profile["fused_moe"],
             native=profile["native"],
         )
+    sparse_cfg = SparseAttnConfig.from_profile(profile)
+    scheduler_cls = None
+    if profile.get("stats_dir") or sparse_cfg.enabled:
+        from lightx2v.models.schedulers.magi2.euler_scheduler import Magi2EulerScheduler
+
+        scheduler_cls = Magi2EulerScheduler
+    headroom_gib = profile.get("decode_headroom_gib")
+    headroom = int(headroom_gib) * 1024**3 if headroom_gib is not None else None
     stats = None
     with ExitStack() as stack:
         if recipe["policy"] == BACKBONE:
@@ -72,12 +81,10 @@ def run_worker(profile, cfg, infer):
 
             stack.enter_context(fp8_backbone(Magi2MultiHeadMoEWeights))
         if profile.get("stats_dir"):
-            from lightx2v.models.schedulers.magi2.euler_scheduler import Magi2EulerScheduler
-
             from .router_stats import RoutingCounters
 
             stats = RoutingCounters()
-            stack.enter_context(stats.observe(Magi2Runner, Magi2EulerScheduler))
+            stack.enter_context(stats.observe(Magi2Runner, scheduler_cls))
         stack.enter_context(
             hooks(
                 Magi2Model,
@@ -87,9 +94,12 @@ def run_worker(profile, cfg, infer):
                 backend,
                 profile["activation"] == "fp8",
                 sage=profile["sage"],
+                sparse_attn=sparse_cfg if sparse_cfg.enabled else None,
                 runner_cls=Magi2Runner,
+                scheduler_cls=scheduler_cls,
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
+                headroom=headroom,
             )
         )
         result = infer()
