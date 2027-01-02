@@ -24,6 +24,7 @@
       <a href="#multimodal">叁 · 多模态画廊</a>
       <a href="#quant">肆 · 量化对比</a>
       <a href="#quickstart">伍 · 代码上手</a>
+      <a href="#update">陆 · 最新进展</a>
       <a class="nav-gh" href="https://cngpu.org/cards/mtt-s5000/" target="_blank" rel="noopener">MTT S5000 档案 ↗</a>
     </nav>
   </header>
@@ -670,6 +671,183 @@ MUSA_VISIBLE_DEVICES=0,1 magi2-kit infer --profile s5000-2x-stream \
   --text-encoder /data/MAGI-2/variants/qwen-fp8-channel \
   --host 0.0.0.0 --port 8080 --output-dir ./outputs
 # 浏览器打开 http://&lt;节点IP&gt;:8080/ 即可上传参考图/音频/视频并实时播放成片</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- 陆 · 最新进展 Update -->
+    <section id="update">
+      <div class="section-head">
+        <p class="eyebrow"><span class="no">陆</span><span>Update · 2027-01 · 20.5s 出片 · 4 卡 42s · 单机原生 30 秒</span></p>
+        <h2>最新更新：6 步蒸馏 LoRA、少卡 FP4 提速与 S5000 原生 30 秒长视频</h2>
+        <p class="sub">
+          基于合入 <code>main</code> 的三条新 PR（<a href="https://github.com/cngpu/magi2-kit/pull/1" target="_blank" rel="noopener">#1 FP4 Head-Grouped 分块</a> ·
+          <a href="https://github.com/cngpu/magi2-kit/pull/2" target="_blank" rel="noopener">#2 6 步蒸馏 LoRA</a> ·
+          <a href="https://github.com/cngpu/magi2-kit/pull/3" target="_blank" rel="noopener">#3 原生 BSA 稀疏注意力与 30s 护栏</a>，CI 423/423 全绿），
+          我们在单台 8×80 GiB MTT S5000 上把 540p 出片压至 <strong>20.55 秒</strong>、4 卡压至 <strong>41.74 秒</strong>，并首次在单机 8×80 GiB 上打通 <strong>原生 30 秒 540p（5 分钟）与 30 秒 720p/25fps（678,128 tokens / 750 帧，官方原版需 ~233 GB/卡）</strong>。
+        </p>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>新能力 / 档位</th>
+              <th class="num">卡数</th>
+              <th>分辨率 / 时长</th>
+              <th class="num">步数</th>
+              <th class="num">实测端到端耗时</th>
+              <th>对比与关键突破</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="highlight">
+              <td><strong><code>s5000-8x-quality</code> + Sage + 6-step LoRA</strong></td>
+              <td class="num">8 卡</td>
+              <td>540p / 5.2s</td>
+              <td class="num">6</td>
+              <td class="num"><strong>20.55 s</strong> (热态)</td>
+              <td class="wrap"><span class="pill pill-amber">极速出片</span> ~175 条/时，较原版 BF16（871s）提速 <strong>42.4×</strong></td>
+            </tr>
+            <tr>
+              <td><code>s5000-4x-compact</code>（Head-Grouped FP4）</td>
+              <td class="num"><strong>4 卡</strong></td>
+              <td>540p / 5.2s</td>
+              <td class="num">16</td>
+              <td class="num"><strong>101.65 s</strong> (热态 ~84s)</td>
+              <td class="wrap">消除少卡 2×–8× padding 空算，突破双 4 卡吞吐门槛</td>
+            </tr>
+            <tr>
+              <td><code>s5000-4x-720p</code> + Head-Chunk + 6-step LoRA</td>
+              <td class="num"><strong>4 卡</strong></td>
+              <td>540p / 5.2s</td>
+              <td class="num">6</td>
+              <td class="num"><strong>41.74 s</strong> (热态)</td>
+              <td class="wrap">半台 S5000 40 秒级出片（FP4 专家 + FP8 骨干）</td>
+            </tr>
+            <tr>
+              <td><code>s5000-8x-ultralong</code> + 原生 BSA-20%</td>
+              <td class="num">8 卡</td>
+              <td>720p / 10s / 25fps</td>
+              <td class="num">16</td>
+              <td class="num"><strong>419.40 s</strong></td>
+              <td class="wrap">全 16 步无拖影；叠加 6 步 LoRA 可压至 <strong>188.8 s</strong>（3.3× vs FA3）</td>
+            </tr>
+            <tr>
+              <td><code>s5000-8x-ultralong</code> + 原生 BSA-20%</td>
+              <td class="num">8 卡</td>
+              <td><strong>540p / 30s / 12.5fps</strong></td>
+              <td class="num">16</td>
+              <td class="num"><strong>303.78 s</strong> (5.1 min)</td>
+              <td class="wrap">375 帧全 30 秒电影级连贯画质，单机 8×80G 零 OOM</td>
+            </tr>
+            <tr class="highlight">
+              <td><strong><code>s5000-8x-ultralong</code> + BSA-20% + LoRA</strong></td>
+              <td class="num">8 卡</td>
+              <td><strong>720p / 30s / 25fps</strong></td>
+              <td class="num">6</td>
+              <td class="num"><strong>955.09 s</strong> (15.9 min)</td>
+              <td class="wrap"><span class="pill pill-amber">678K Tokens</span> 750 帧原生全高清 30 秒有声视频（官方 BF16 需 ~233 GB/卡）</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="video-grid cols-3">
+        <article class="vcard">
+          <div class="vmedia">
+            <video controls playsinline preload="none" poster="assets/posters/upd_8x_lora6_mars_5s.jpg" src="assets/videos/upd_8x_lora6_mars_5s.mp4"></video>
+            <span class="vbadge">8× S5000 · 6-step LoRA</span>
+            <span class="vbadge right">20.55 s 热态</span>
+          </div>
+          <div class="vbody">
+            <h3 class="vtitle">火星赤红峡谷宇航员（20.55 秒出片）</h3>
+            <div class="vmeta"><span>s5000-8x-quality</span><span>Sage + LoRA</span><span>896×512 · 5.2s</span></div>
+            <p class="vdesc">接入 1.14 GiB 社区 6 步蒸馏 LoRA（仅合并非路由骨干，直接复用 FP8 专家），热态 20.55 秒输出完整宇航服细节、风沙与呼吸音效。</p>
+          </div>
+        </article>
+
+        <article class="vcard">
+          <div class="vmedia">
+            <video controls playsinline preload="none" poster="assets/posters/upd_8x_lora6_guilin_5s.jpg" src="assets/videos/upd_8x_lora6_guilin_5s.mp4"></video>
+            <span class="vbadge">8× S5000 · 6-step LoRA</span>
+            <span class="vbadge right">6 步 · 42× vs BF16</span>
+          </div>
+          <div class="vbody">
+            <h3 class="vtitle">桂林晨雾漓江渔舟（6 步实时合并）</h3>
+            <div class="vmeta"><span>FP8-b128 + LoRA</span><span>桨声 + 远笛</span><span>896×512 · 5.2s</span></div>
+            <p class="vdesc">清晨薄雾、喀斯特峰林逆光与水面涟漪层次细腻，同时自带轻柔划桨水声与远处竹笛声。</p>
+          </div>
+        </article>
+
+        <article class="vcard">
+          <div class="vmedia">
+            <video controls playsinline preload="none" poster="assets/posters/upd_4x_lora6_egret_5s.jpg" src="assets/videos/upd_4x_lora6_egret_5s.mp4"></video>
+            <span class="vbadge">4× S5000 · 联合优化</span>
+            <span class="vbadge right">41.74 s 热态</span>
+          </div>
+          <div class="vbody">
+            <h3 class="vtitle">仅 4 卡 42 秒出片：清晨薄雾白鹭</h3>
+            <div class="vmeta"><span>s5000-4x-720p</span><span>Head-Chunk + LoRA</span><span>FP4 + FP8 骨干</span></div>
+            <p class="vdesc">叠加 Head-Grouped FP4 分块（单卡大幅减少 padding 浪费）与 6 步 LoRA，仅用半台机器 41.74 秒生成白鹭掠湖与水面倒影。</p>
+          </div>
+        </article>
+      </div>
+
+      <div class="video-grid cols-2" style="margin-top:20px">
+        <article class="vcard">
+          <div class="vmedia">
+            <video controls playsinline preload="none" poster="assets/posters/upd_8x_bsa20_540p_30s.jpg" src="assets/videos/upd_8x_bsa20_540p_30s.mp4"></video>
+            <span class="vbadge">8× S5000 · 原生 30 秒 540p</span>
+            <span class="vbadge right">303.8 s · 375 帧 · 16 步</span>
+          </div>
+          <div class="vbody">
+            <h3 class="vtitle">单机 8 卡原生 30 秒有声视频（540p · 满 16 步）</h3>
+            <div class="vmeta"><span>s5000-8x-ultralong</span><span>BSA-20% 稀疏</span><span>~176K Tokens</span></div>
+            <p class="vdesc">S5000 原生 <code>bsa_mp31</code> 块稀疏注意力 + 完整音频/文本多模态区间保护 + TurboVAE 分窗护栏，5 分钟直出 30 秒连贯高地蒸汽火车长镜头。</p>
+          </div>
+        </article>
+
+        <article class="vcard">
+          <div class="vmedia">
+            <video controls playsinline preload="none" poster="assets/posters/upd_8x_bsa20_lora6_720p_30s.jpg" src="assets/videos/upd_8x_bsa20_lora6_720p_30s.mp4"></video>
+            <span class="vbadge">8× S5000 · 原生 30 秒 720p</span>
+            <span class="vbadge right">955.1 s · 750 帧 · 678K Tokens</span>
+          </div>
+          <div class="vbody">
+            <h3 class="vtitle">极限突破：单机 8×80G 原生 30 秒 720p / 25fps</h3>
+            <div class="vmeta"><span>678,128 Tokens</span><span>BSA-20% + LoRA</span><span>VAE 36.2 s</span></div>
+            <p class="vdesc">单步 BSA-20% 从 Dense Sage 的 204s 压至 126.7s，配合 SwiGLU <code>int32</code> 溢出修复与 32K token 分块，成功在 80 GiB 卡上跑通全高清 30 秒 750 帧生成。</p>
+          </div>
+        </article>
+      </div>
+
+      <div class="callout-box">
+        <h3>顺手挖出的深坑：为什么 720p / 30s（678K Tokens）一开始会出纯噪点？</h3>
+        <p>
+          在 <code>720p / 30s / 25fps</code> 下，SP8 切分后每卡本地序列长度高达 <strong>84,766 tokens</strong>；上游 LightX2V 的 MUSA Triton <code>magi2_swiglu7_interleaved_op</code> 在 <code>T_local &gt;= 65,536</code>（中间维 16,384）时 <code>2 * n_pairs &gt;= 2^31</code> 触发了 <code>int32</code> 溢出回绕成负数，导致 4 层 Dense MLP（0、1、38、39）输出 100% 归零、整条音画变成纯噪点。我们在 <code>magi2-kit</code> 中加入 <code>token_chunk_size: 32768</code> 与预分配分块守卫后彻底根治，无需改动 LightX2V 源码即可稳定出片。
+        </p>
+      </div>
+
+      <div class="code-grid">
+        <div class="code-card">
+          <div class="code-head"><span>新用法 1 · 8 卡 20.5 秒极速出片（6 步 LoRA + Sage）</span><button class="copy-btn">复制</button></div>
+          <pre>magi2-kit infer --profile s5000-8x-quality --sage \
+  --model /data/MAGI-2 --base /data/MAGI-2/variants/experts-fp8-block128 \
+  --text-encoder /data/MAGI-2/variants/qwen-fp8-channel \
+  --lora /data/MAGI-2/loras/MAGI-2-Ludicrous-Preview/magi2_ludicrous_preview_lora_bf16.safetensors \
+  --steps 6 --prompt "火星日落峡谷中的宇航员与风沙声" --output mars_20s.mp4 \
+  -- --resolution 540p --fps 12.5 --seconds 5.2</pre>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head"><span>新用法 2 · 单机 8×80G 原生 30 秒长视频（BSA 稀疏注意力）</span><button class="copy-btn">复制</button></div>
+          <pre>magi2-kit infer --profile s5000-8x-ultralong \
+  --model /data/MAGI-2 --base /data/MAGI-2/variants/experts-fp4-e2m1-g32-backbone-fp8 \
+  --text-encoder /data/MAGI-2/variants/qwen-fp8-channel \
+  --sparse-attn bsa --sparse-keep-ratio 0.20 --sparse-dense-steps 2,2 \
+  --prompt "晨雾山谷中穿行的复古蒸汽火车与汽笛声" --output train_30s.mp4 \
+  -- --resolution 540p --fps 12.5 --seconds 30</pre>
         </div>
       </div>
     </section>
