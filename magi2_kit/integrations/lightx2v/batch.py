@@ -24,11 +24,12 @@ _FIELDS = {
     "aspect_ratio",
     "video_decoder",
     "infer_steps",
+    "steps",
     "generate_audio",
 }
 
 
-def read_requests(path, default=None):
+def read_requests(path, default=None, default_steps=None):
     default = [] if default is None else default
     jobs = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(jobs, list) or not jobs:
@@ -37,7 +38,7 @@ def read_requests(path, default=None):
     result = []
     for i, job in enumerate(jobs):
         try:
-            row = normalize(job, default)
+            row = normalize(job, default, default_steps=default_steps)
             output = row["save_result_path"]
             if output in outputs or output == str(Path(path).resolve()):
                 raise ValueError("duplicate or conflicting output")
@@ -48,12 +49,20 @@ def read_requests(path, default=None):
     return result
 
 
-def normalize(job, default):
+def normalize(job, default, default_steps=None):
     if not isinstance(job, dict):
         raise TypeError("expected an object")
     if unknown := job.keys() - _FIELDS:
         raise ValueError(f"unknown fields {sorted(unknown)}")
     job = job.copy()
+    if "steps" in job and "infer_steps" in job:
+        raise ValueError("choose steps or infer_steps")
+    if "steps" in job:
+        if type(job["steps"]) is not int:
+            raise ValueError("steps must be an integer")
+        job["infer_steps"] = job.pop("steps")
+    elif default_steps is not None and "infer_steps" not in job:
+        job["infer_steps"] = default_steps
     task = job.setdefault("task", "t2av")
     if task not in ("t2av", "i2av"):
         raise ValueError("task must be t2av or i2av")

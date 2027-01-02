@@ -33,6 +33,8 @@ def service(options, schemas, default):
                     options["profile"],
                     default,
                     schemas,
+                    default_steps=options.get("default_steps", 16),
+                    lora=options.get("lora"),
                 )
             )
             jobs = http.jobs

@@ -40,6 +40,8 @@ CLIENT_FIELDS = {
     "seconds",
     "fps",
     "seed",
+    "infer_steps",
+    "steps",
     "progressive_resolution",
     "taylor_cache",
     "taylor_skip_steps",
@@ -98,16 +100,29 @@ def decode_request(content_type, data):
             text = value.decode("utf-8")
             fields[key] = (
                 json.loads(text)
-                if key in {"seconds", "fps", "seed", "progressive_resolution", "taylor_cache"}
+                if key
+                in {
+                    "seconds",
+                    "fps",
+                    "seed",
+                    "infer_steps",
+                    "steps",
+                    "progressive_resolution",
+                    "taylor_cache",
+                }
                 else text
             )
     return fields, uploads
 
 
 class Jobs:
-    def __init__(self, output, uploads, profile, default, schemas=None):
+    def __init__(self, output, uploads, profile, default, schemas=None, default_steps=16, lora=None):
+        if type(default_steps) is not int or default_steps < 1:
+            raise ValueError("default_steps must be a positive integer")
         self.output, self.uploads, self.profile = output, uploads, profile
         self.default, self.schemas = default, schemas
+        self.default_steps = default_steps
+        self.lora = lora
         self.pending = queue.Queue(maxsize=16)
         self.lock = threading.Lock()
         self.records = {}
@@ -127,6 +142,8 @@ class Jobs:
                 "model": "draining" if self.stopping else self.model,
                 "queue_length": self.pending.qsize(),
                 "taylor_skip_steps": self.default,
+                "infer_steps": self.default_steps,
+                **({"lora": self.lora} if self.lora else {}),
             }
 
     def submit(self, fields, uploads):
@@ -168,7 +185,9 @@ class Jobs:
             for kind, limit in (("image", 50), ("audio", 10), ("video", 10)):
                 if sum(kind + "_path" in ref for ref in refs) > limit:
                     raise ValueError("too many references")
-            job = normalize(job, self.default)
+            job = normalize(
+                job, self.default, default_steps=None if self.default_steps == 16 else self.default_steps
+            )
             if self.schemas:
                 job = validate_schema(job, self.schemas)
             with self.lock:
@@ -347,14 +366,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def listen(host, port, output_dir, profile, default, schemas=None):
+def listen(host, port, output_dir, profile, default, schemas=None, default_steps=16, lora=None):
     output = Path(output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     with (
         tempfile.TemporaryDirectory(prefix=".inputs-", dir=output) as tmp,
         ThreadingHTTPServer((host, port), Handler) as server,
     ):
-        server.jobs = Jobs(output, Path(tmp), profile, default, schemas)
+        server.jobs = Jobs(
+            output, Path(tmp), profile, default, schemas, default_steps=default_steps, lora=lora
+        )
         server.page = Path(__file__).with_name("index.html").read_bytes()
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.15}, daemon=True

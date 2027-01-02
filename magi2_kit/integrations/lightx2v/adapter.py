@@ -35,21 +35,85 @@ def logical_shapes(shapes, recipe):
     return shapes
 
 
+def _merge_unit_lora(lora, raw, src_to_dst, unit):
+    targets = [src for src in src_to_dst if lora.has_target(src)]
+    if not targets:
+        return
+    with lora.session():
+        for src in targets:
+            dst = src_to_dst[src]
+            weight = raw[dst]
+            if weight.dtype == torch.float8_e4m3fn:
+                scale_src = src + "_scale"
+                if scale_src not in src_to_dst:
+                    raise ValueError(
+                        f"FP8 LoRA target {src} is missing scale tensor {scale_src} in unit {unit}"
+                    )
+                scale_dst = src_to_dst[scale_src]
+                raw[dst], raw[scale_dst] = lora.apply_to_fp8_channel(src, weight, raw[scale_dst])
+            elif weight.dtype in (torch.bfloat16, torch.float16, torch.float32):
+                if src + "_scale" in src_to_dst:
+                    raise ValueError(
+                        f"unexpected scale tensor for non-FP8 LoRA target {src} in unit {unit}"
+                    )
+                raw[dst] = lora.apply_to_bf16(src, weight)
+            else:
+                raise ValueError(
+                    f"unsupported base weight dtype {weight.dtype} for LoRA target {src}"
+                )
+
+
+class LoraOnlyAdapter:
+    """Dense-only LoRA merge adapter when routed experts use native LightX2V loading."""
+
+    def __init__(self, row_range, lora):
+        self.rows = row_range
+        self.lora = lora
+
+    def prepare(self, units, unit_names, ep_suffixes, stack):
+        self.lora.reset()
+        for unit in unit_names:
+            raw = {}
+            src_to_dst = {}
+            for path, pairs in units[unit].items():
+                with safe_open(path, framework="pt", device="cpu") as f:
+                    for src, dst in pairs:
+                        if dst.endswith(ep_suffixes) and self.rows is not None:
+                            if self.lora.tracks_key(src):
+                                raise ValueError(f"cannot apply LoRA to EP-sharded tensor {src}")
+                            start, end = self.rows
+                            raw[dst] = f.get_slice(src)[start:end]
+                        else:
+                            raw[dst] = f.get_tensor(src)
+                            if self.lora.tracks_key(src):
+                                src_to_dst[src] = dst
+            _merge_unit_lora(self.lora, raw, src_to_dst, unit)
+            yield raw
+        self.lora.verify_all_applied()
+
+    def pack(self, block_idx, raw):
+        return None
+
+
 class ResidentAdapter:
     """Serve native dense leaves plus private packed banks to stream_magi2_units."""
 
-    def __init__(self, recipe, row_range, device, registry, stream=None):
+    def __init__(self, recipe, row_range, device, registry, stream=None, lora=None):
         self.recipe = recipe
         self.rows = row_range or (0, recipe["heads"] * recipe["experts"])
         self.device = device
         self.registry = registry
         self.pending = {}
         self.stream = stream
+        self.lora = lora
 
     def prepare(self, units, unit_names, ep_suffixes, stack):
+        if self.lora is not None:
+            self.lora.reset()
         start, end = self.rows
         for unit in unit_names:
             raw = {}
+            src_to_dst = {}
             layer = unit.split(".")[-1]
             hot = self.recipe["hot"].get(layer, [])
             a, b = bisect_left(hot, start), bisect_left(hot, end)
@@ -66,10 +130,18 @@ class ResidentAdapter:
                             if hi > lo:
                                 self.pending[src.rsplit(".", 1)[1]] = f.get_slice(src)[lo:hi]
                         elif dst.endswith(ep_suffixes):
+                            if self.lora is not None and self.lora.tracks_key(src):
+                                raise ValueError(f"cannot apply LoRA to EP-sharded tensor {src}")
                             raw[dst] = f.get_slice(src)[start:end]
                         else:
                             raw[dst] = f.get_tensor(src)
+                            if self.lora is not None and self.lora.tracks_key(src):
+                                src_to_dst[src] = dst
+            if self.lora is not None:
+                _merge_unit_lora(self.lora, raw, src_to_dst, unit)
             yield raw
+        if self.lora is not None:
+            self.lora.verify_all_applied()
 
     def pack(self, block_idx, raw):
         if not self.pending:
@@ -177,8 +249,30 @@ def _routed(tokens, gate, bias, layer, backend, a8, stats=None):
 
 
 @contextmanager
+def lora_hooks(model, lora):
+    """Install a dense-only LoRA merge adapter on LightX2V's native loader."""
+
+    def adapter(instance):
+        return LoraOnlyAdapter(instance.shard.row_range, lora)
+
+    with patch.object(model, "_checkpoint_adapter", adapter, create=True):
+        yield
+
+
+@contextmanager
 def hooks(
-    model, io, modules, recipe, backend, a8, *, sage=False, resident=None, runner_cls=None, stats=None
+    model,
+    io,
+    modules,
+    recipe,
+    backend,
+    a8,
+    *,
+    sage=False,
+    resident=None,
+    runner_cls=None,
+    stats=None,
+    lora=None,
 ):
     """Scoped changes to the current torchrun worker, restored on all exit paths."""
     registry = {}
@@ -247,7 +341,9 @@ def hooks(
                 raise RuntimeError("one streaming model per worker")
             stream = ExpertStream(instance.device, resident)
             guard.stream = stream
-        return ResidentAdapter(recipe, instance.shard.row_range, instance.device, registry, stream)
+        return ResidentAdapter(
+            recipe, instance.shard.row_range, instance.device, registry, stream, lora=lora
+        )
 
     def ranked(
         tokens,

@@ -32,8 +32,21 @@ def main():
 
 
 def run_worker(profile, cfg, infer):
+    lora_cfg = profile.get("lora")
+    lora = None
+    if lora_cfg:
+        from .lora import LoraAdapter
+
+        lora = LoraAdapter(lora_cfg["path"], lora_scale=lora_cfg["scale"])
     if profile["backend"] != "musa_mp31" or profile["policy"] == "full-fp8-channel":
-        return infer()
+        if lora is None:
+            return infer()
+        from lightx2v.models.networks.magi2.model import Magi2Model
+
+        from .adapter import lora_hooks
+
+        with lora_hooks(Magi2Model, lora):
+            return infer()
     from lightx2v.models.networks.magi2 import checkpoint_io, kernels
     from lightx2v.models.networks.magi2.infer import transformer_infer
     from lightx2v.models.networks.magi2.model import Magi2Model
@@ -90,6 +103,7 @@ def run_worker(profile, cfg, infer):
                 runner_cls=Magi2Runner,
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
+                lora=lora,
             )
         )
         result = infer()

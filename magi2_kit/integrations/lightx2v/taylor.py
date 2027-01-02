@@ -6,6 +6,8 @@ DEFAULT = (5, 8, 11, 14)
 
 
 def schedule(value, steps=16):
+    if type(steps) is not int or steps < 1:
+        raise ValueError("infer_steps must be a positive integer")
     if isinstance(value, str):
         try:
             value = [int(s) for s in value.split(",")]
@@ -21,6 +23,7 @@ def schedule(value, steps=16):
 
 
 def resolve(job, default):
+    steps = job.get("infer_steps", 16)
     if "taylor_cache" in job and "taylor_skip_steps" in job:
         raise ValueError("choose taylor_cache or taylor_skip_steps")
     if "taylor_cache" in job:
@@ -30,7 +33,10 @@ def resolve(job, default):
     elif "taylor_skip_steps" in job:
         value = job["taylor_skip_steps"]
     else:
-        value = [] if job.get("progressive_resolution") else default
+        if job.get("progressive_resolution") or steps <= 6 or any(i >= steps for i in default):
+            value = []
+        else:
+            value = default
     if value and job.get("progressive_resolution"):
         raise ValueError("LightX2V disables Taylor during progressive resolution")
-    return schedule(value, job.get("infer_steps", 16))
+    return schedule(value, steps)
