@@ -565,7 +565,7 @@ def hooks(
         if resident is not None:
             if stream is not None:
                 raise RuntimeError("one streaming model per worker")
-            stream = ExpertStream(instance.device, resident)
+            stream = ExpertStream(instance.device, resident, profiler=profiler)
             guard.stream = stream
         return ResidentAdapter(
             recipe, instance.shard.row_range, instance.device, registry, stream, lora=lora
@@ -712,7 +712,9 @@ def hooks(
 
             def block(self, block_idx, *args, **kwargs):
                 stream.before_block(block_idx)
-                return original_block(self, block_idx, *args, **kwargs)
+                result = original_block(self, block_idx, *args, **kwargs)
+                stream.after_block(block_idx)
+                return result
 
             stack.enter_context(patch.object(transformer, "run_block", block))
             stack.callback(lambda: stream.close() if stream is not None else None)

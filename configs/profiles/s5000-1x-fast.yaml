@@ -1,0 +1,13 @@
+backend: musa_mp31
+world_size: 1
+policy: experts-fp4-e2m1-g32-backbone-fp8
+dense: fp8
+routed_experts: fp4_e2m1_g32
+activation: fp8
+rotation: 128
+mse_opt: true
+dense_weight_sharding: false
+stream_offload: true
+resident_moe_layers: 4
+token_chunk_size: 8192
+sage: true

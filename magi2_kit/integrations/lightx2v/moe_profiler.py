@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -51,6 +51,23 @@ class MoeProfiler:
         self.stages_ms: dict[str, float] = dict.fromkeys(STAGES, 0.0)
         self.stage_calls: dict[str, int] = dict.fromkeys(STAGES, 0)
         self.formats: dict[str, dict[str, object]] = {}
+        self.stream_h2d_wait_ms: float = 0.0
+        self.stream_layers_fetched: int = 0
+        self._flush_callbacks: list[Callable[[], object]] = []
+
+    def register_flush(self, callback: Callable[[], object]) -> None:
+        if callback not in self._flush_callbacks:
+            self._flush_callbacks.append(callback)
+
+    def flush(self) -> None:
+        for callback in list(self._flush_callbacks):
+            callback()
+
+    def record_stream_wait(self, wait_ms: float) -> None:
+        self.stream_h2d_wait_ms += float(wait_ms)
+
+    def record_stream_fetch(self, count: int = 1) -> None:
+        self.stream_layers_fetched += int(count)
 
     def begin(self, device=None) -> float:
         _sync(device)
@@ -124,6 +141,7 @@ class MoeProfiler:
         entry["m_pad_w2"] = int(entry["m_pad_w2"]) + m_pad_w2
 
     def summary(self, rank: int = 0) -> dict[str, object]:
+        self.flush()
         m_pad = (self.m_pad_w13 + self.m_pad_w2) // 2
         pad_ratio = (m_pad / self.m_real) if self.m_real else 0.0
         pad_ratio_w13 = (self.m_pad_w13 / self.m_real) if self.m_real else 0.0
@@ -171,6 +189,8 @@ class MoeProfiler:
             "stages_ms": stages_ms,
             "stage_calls": stage_calls,
             "formats": formats,
+            "stream_h2d_wait_ms": self.stream_h2d_wait_ms,
+            "stream_layers_fetched": self.stream_layers_fetched,
         }
 
     def save_rank(self, root: str | Path, rank: int) -> Path:
@@ -197,6 +217,8 @@ def _aggregate_reports(ranks: list[dict[str, object]]) -> dict[str, object]:
         for stage in all_stages
     }
     head_groups = sorted({hg for r in ranks for hg in r.get("head_groups", [])})
+    stream_waits = [float(r.get("stream_h2d_wait_ms", 0.0)) for r in ranks]
+    stream_fetched = sum(int(r.get("stream_layers_fetched", 0)) for r in ranks)
     return {
         "timing_mode": TIMING_MODE,
         "world_size": world,
@@ -216,6 +238,9 @@ def _aggregate_reports(ranks: list[dict[str, object]]) -> dict[str, object]:
             "total_ms_max": max(totals, default=0.0),
             "stages_ms_mean": stages_mean,
             "stages_ms_max": stages_max,
+            "stream_h2d_wait_ms_mean": (sum(stream_waits) / world) if world else 0.0,
+            "stream_h2d_wait_ms_max": max(stream_waits, default=0.0),
+            "stream_layers_fetched": stream_fetched,
         },
     }
 

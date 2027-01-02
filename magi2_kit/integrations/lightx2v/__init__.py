@@ -38,23 +38,40 @@ VARIANTS = {
 }
 
 
-def select_variant(profile, variant):
+_FP8_BACKBONE_RESIDENT_BONUS = {1: 2, 2: 4}
+
+
+def select_variant(profile, variant, *, explicit_resident=False):
     if profile.get("stream_offload") and variant not in ("experts-fp4-e2m1-g32", BACKBONE):
         raise ValueError("streaming requires experts-fp4-e2m1-g32 or backbone-fp8")
     if variant not in VARIANTS:
         raise ValueError("invalid DiT checkpoint policy")
     if profile["backend"] != "musa_mp31" and variant != profile["policy"]:
         raise ValueError("incompatible profile and variant")
+    prev_dense = profile.get("dense")
+    new_dense = "fp8" if variant in ("full-fp8-channel", BACKBONE) else "bf16"
     if variant != profile["policy"]:
         profile.pop("rotation", None)
         profile.pop("mse_opt", None)
     profile.update(
         policy=variant,
         routed_experts=VARIANTS[variant],
-        dense="fp8" if variant in ("full-fp8-channel", BACKBONE) else "bf16",
+        dense=new_dense,
     )
     if VARIANTS[variant].startswith("fp"):
         profile["activation"] = "fp8"
+    if (
+        not explicit_resident
+        and profile.get("stream_offload")
+        and "resident_moe_layers" in profile
+        and prev_dense != new_dense
+    ):
+        bonus = _FP8_BACKBONE_RESIDENT_BONUS.get(profile["world_size"], 0)
+        if bonus:
+            if new_dense == "fp8" and prev_dense == "bf16":
+                profile["resident_moe_layers"] = min(36, profile["resident_moe_layers"] + bonus)
+            elif new_dense == "bf16" and prev_dense == "fp8":
+                profile["resident_moe_layers"] = max(0, profile["resident_moe_layers"] - bonus)
 
 
 def load_profile(name):
@@ -215,7 +232,7 @@ def run(args):
             raise ValueError("incomplete or mismatched variant")
         variant = state["recipe"]["policy"]
     if variant:
-        select_variant(profile, variant)
+        select_variant(profile, variant, explicit_resident=args.resident_moe_layers is not None)
     if args.activation:
         if profile["routed_experts"] not in ("int4_g128", "mixed_int4_fp8"):
             raise ValueError("--activation applies only to INT4 banks")

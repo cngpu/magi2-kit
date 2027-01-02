@@ -185,9 +185,14 @@ class DecodeGuard:
             return self.runtime.mem_get_info()[0]
 
         available = free()
-        if available < self.headroom and self.stream is not None:
-            self.stream.release_slots()
-            available = free()
+        if available < self.headroom:
+            from ...backends.musa_mp31 import clear_padded_workspaces
+
+            freed_ws = clear_padded_workspaces(runner.device)
+            if self.stream is not None:
+                self.stream.release_slots()
+            if freed_ws or self.stream is not None:
+                available = free()
         for layer in self.registry.values():
             if available >= self.headroom:
                 break
