@@ -1,5 +1,6 @@
 """Translate kit profiles to native LightX2V startup configuration."""
 
+import argparse
 import json
 import math
 import os
@@ -15,6 +16,12 @@ from ...checkpoint.manifest import verify_directory
 from ...formats import BACKBONE
 from . import taylor
 from .lora import LoraSpec
+from .sparse import (
+    SPARSE_MODES,
+    SparseAttnConfig,
+    normalize_sparse_mode,
+    parse_dense_steps,
+)
 
 VARIANTS = {
     BACKBONE: "fp4_e2m1_g32",
@@ -92,6 +99,19 @@ def deployment(profile, model, base=None, text_encoder=None):
         cfg["text_encoder_ckpt"] = str(Path(text_encoder).resolve())
     if policy in ("full-fp8-channel", BACKBONE):
         cfg.update(dit_quantized=True, dit_quant_scheme="fp8-triton")
+    if profile.get("token_chunk_size") is not None:
+        chunk_size = int(profile["token_chunk_size"])
+        if chunk_size < 1:
+            raise ValueError(f"token_chunk_size must be a positive integer, got {chunk_size}")
+        cfg["token_chunk_size"] = chunk_size
+    sparse_mode = normalize_sparse_mode(profile.get("sparse_attn", "off"))
+    if sparse_mode != "off":
+        first, last = parse_dense_steps(profile.get("sparse_dense_steps", (2, 2)))
+        cfg["sparse_attn"] = {
+            "mode": sparse_mode,
+            "keep_ratio": float(profile.get("sparse_keep_ratio", 0.25)),
+            "dense_steps": [first, last],
+        }
     return cfg
 
 
@@ -149,7 +169,27 @@ def add_arguments(parser, *, serving=False):
         "--activation", choices=["fp8", "bf16"], help="override INT4 activation precision"
     )
     parser.add_argument(
-        "--sage", action="store_true", help="MATE SageAttention including non-aligned sequence tails"
+        "--sage",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="MATE SageAttention including non-aligned sequence tails (use --no-sage to disable profile default)",
+    )
+    parser.add_argument(
+        "--sparse-attn",
+        choices=list(SPARSE_MODES),
+        default=None,
+        help="MP31 Block-Sparse Attention mode: off, bsa (dynamic top-k), bsa-full (all blocks)",
+    )
+    parser.add_argument(
+        "--sparse-keep-ratio",
+        type=float,
+        default=None,
+        help="fraction of KV blocks kept in --sparse-attn bsa mode (default 0.25)",
+    )
+    parser.add_argument(
+        "--sparse-dense-steps",
+        default=None,
+        help="first,last dense boundary steps for sparse attention schedule (default 2,2)",
     )
     parser.add_argument(
         "--no-mate-moe", action="store_true", help="prefer Triton W4 or DeepGEMM over MATE"
@@ -180,10 +220,38 @@ def run(args):
         if profile["routed_experts"] not in ("int4_g128", "mixed_int4_fp8"):
             raise ValueError("--activation applies only to INT4 banks")
         profile["activation"] = args.activation
-    if profile["policy"] == "full-fp8-channel" and (args.sage or args.reference or args.no_mate_moe):
-        raise ValueError("full-fp8-channel uses the native LightX2V backend")
-    profile.update(reference=args.reference, sage=args.sage, prefer_mate=not args.no_mate_moe)
+    sparse_mode = normalize_sparse_mode(
+        args.sparse_attn if args.sparse_attn is not None else profile.get("sparse_attn", "off")
+    )
+    keep_ratio = (
+        args.sparse_keep_ratio
+        if args.sparse_keep_ratio is not None
+        else float(profile.get("sparse_keep_ratio", 0.25))
+    )
+    dense_first, dense_last = parse_dense_steps(
+        args.sparse_dense_steps
+        if args.sparse_dense_steps is not None
+        else profile.get("sparse_dense_steps", (2, 2))
+    )
+    sage = bool(args.sage) if args.sage is not None else bool(profile.get("sage", False))
     musa = profile["backend"] == "musa_mp31"
+    if sage and not musa:
+        raise ValueError("--sage requires MUSA")
+    if sparse_mode != "off" and not musa:
+        raise ValueError("--sparse-attn requires MUSA")
+    if profile["policy"] == "full-fp8-channel" and (
+        sage or sparse_mode != "off" or args.reference or args.no_mate_moe
+    ):
+        raise ValueError("full-fp8-channel uses the native LightX2V backend")
+    profile.update(
+        reference=args.reference,
+        sage=sage,
+        sparse_attn=sparse_mode,
+        sparse_keep_ratio=keep_ratio,
+        sparse_dense_steps=[dense_first, dense_last],
+        prefer_mate=not args.no_mate_moe,
+    )
+    SparseAttnConfig.from_profile(profile)
     profile["native"] = not args.no_native and musa
     profile["bucket_dense"] = (
         musa
@@ -197,8 +265,6 @@ def run(args):
         and profile["activation"] == "fp8"
         and not (args.no_fused_moe or args.reference or args.no_mate_moe)
     )
-    if args.sage and profile["backend"] != "musa_mp31":
-        raise ValueError("--sage requires MUSA")
     cfg = deployment(profile, args.model_path, args.base, args.text_encoder)
     base = Path(cfg["base_ckpt"])
     if (

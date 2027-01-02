@@ -27,12 +27,17 @@ def export(profile, output, weights=None):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         out = Path(tmp) / "bundle"
         kit = out / "magi2_kit"
-        for file in (*src.rglob("*.py"), *src.rglob("*.mu"), *src.rglob("*.html")):
+        for file in (*src.rglob("*.py"), *src.rglob("*.mu"), *src.rglob("*.muh"), *src.rglob("*.html")):
             dest = kit / file.relative_to(src)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(file, dest)
         for folder in ("profiles", "licenses"):
             shutil.copytree(src / folder, kit / folder)
+        bsa_notice = src / "kernels" / "bsa_mp31" / "NOTICE"
+        if bsa_notice.is_file():
+            dest_notice = kit / "kernels" / "bsa_mp31" / "NOTICE"
+            dest_notice.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bsa_notice, dest_notice)
         shutil.copyfile(src / "eval" / "README.md", kit / "eval" / "README.md")
         shutil.copytree(src / "examples", out / "examples")
         (out / "weights").mkdir()

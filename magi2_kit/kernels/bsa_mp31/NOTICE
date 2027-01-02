@@ -1,0 +1,32 @@
+Third-Party Attribution Notice for magi2_kit/kernels/bsa_mp31
+==============================================================
+
+This directory bundles forward-only MP31 MUSA Block-Sparse Attention (BSA)
+kernel sources derived from:
+
+  Project: cngpu/s5000-infra
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+
+Included files derived from cngpu/s5000-infra:
+  - csrc/bsa_common.muh
+  - csrc/bsa_fwd_mp31.mu
+  - csrc/bsa_meta.mu
+
+Modifications made in magi2-kit:
+  - Packaged strictly for forward-only MP31 inference (backward kernel sources
+    are omitted).
+  - Trimmed backward-only kernels and C exports (`bwd_preprocess_delta_d128_kernel`,
+    `dq_fp32_to_out_d128_kernel`, `bsa_bwd_preprocess_delta`, `bsa_dq_fp32_to_out`,
+    and associated FP16/BF16 backward helper functions) from `csrc/bsa_meta.mu`.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use these files except in compliance with the License.
+You may obtain a copy of the License at:
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
