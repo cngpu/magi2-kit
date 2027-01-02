@@ -213,6 +213,8 @@ class NativeOps:
         else:
             if n_valid > rows:
                 raise ValueError("gather_to_padded scatter requires n_valid <= rows")
+            if tok is None and n_valid > len(q_x):
+                raise ValueError("gather_to_padded scatter requires n_valid <= len(q_x) when tok is None")
             if validate_indices:
                 _validate_range(tok, 0, len(q_x), "tok")
                 _validate_range(dst, 0, rows, "dst")
@@ -287,11 +289,11 @@ class NativeOps:
             raise ValueError("pad_to_valid length must equal padded rows")
         x = _align16(x)
         # With fused gather-to-padded available, quantize each unique token row once
-        # whenever padding is requested and gather directly into padded slots in a
-        # single pass with zero intermediate index_select/copy.
-        if self.has_gather_to_padded and dst is not None:
-            out_buf = _buffers(x, rows, 512, False, out=out) if out is not None else None
-            q_uniq, s_uniq = _buffers(x, len(x), 512, False)
+        # whenever padding or explicit pad_to_valid mapping is requested and gather directly
+        # into padded slots in a single pass with zero intermediate index_select/copy.
+        if self.has_gather_to_padded and (dst is not None or pad_to_valid is not None):
+            out_buf = _buffers(x, rows, 512, block, out=out) if out is not None else None
+            q_uniq, s_uniq = _buffers(x, len(x), 512, block)
             if len(x):
                 checked(
                     self.lib.launch_gather_fp8_d512,
@@ -302,7 +304,7 @@ class NativeOps:
                     s_uniq.data_ptr(),
                     len(x),
                     rot,
-                    0,
+                    int(block),
                     0,
                     _stream(x),
                 )
@@ -325,8 +327,8 @@ class NativeOps:
         dst_c = None if dst is None else dst.long().contiguous()
         # Direct or legacy 3-symbol path: legacy 3-symbol .so lacked non-mult-4 CTA sync
         # and unpadded H256 dispatch, so delegate cleanly to fused_ops when hit on a legacy lib.
+        pre = bool((rot and dst_c is not None) or pad_to_valid is not None)
         if not self.has_gather_to_padded:
-            pre = bool(rot and dst_c is not None)
             n_launch = len(x) if pre else len(tok_c)
             if (n_launch % 4 != 0) or (not pre and dst_c is None and rot == 256):
                 from ...backends.musa_mp31 import fused_ops
@@ -336,7 +338,6 @@ class NativeOps:
                 return fused_ops.gather_to_padded_fp8(
                     q_u, s_u, tok_c, dst_c, rows, pad_to_valid=pad_to_valid, out=out_buf
                 )
-        pre = bool(rot and dst_c is not None)
         src = torch.arange(len(x), device=x.device, dtype=torch.int64) if pre else tok_c
         pad = src if pre else dst_c
         out_buf = _buffers(x, rows, 512, block, out=out) if out is not None else None
@@ -380,6 +381,11 @@ class NativeOps:
         _check_index_1d(dst, "dst", gu.device)
         if src is not None and dst is not None and len(src) != len(dst):
             raise ValueError("src and dst must have the same length")
+        n_valid = len(src) if src is not None else (len(dst) if dst is not None else len(gu))
+        if n_valid > rows:
+            raise ValueError("swiglu requires n_valid <= rows")
+        if src is None and n_valid > len(gu):
+            raise ValueError("swiglu requires n_valid <= len(gu) when src is None")
         if validate_indices:
             _validate_range(src, 0, len(gu), "src")
             _validate_range(dst, 0, rows, "dst")
@@ -484,6 +490,8 @@ class NativeOps:
         m_out = n_valid if rows is None else rows
         if m_out < 0 or n_valid > m_out:
             raise ValueError("swiglu_valid scatter requires n_valid <= m_out")
+        if src is None and n_valid > len(gu):
+            raise ValueError("swiglu_valid scatter requires n_valid <= len(gu) when src is None")
         if validate_indices:
             _validate_range(src, 0, len(gu), "src")
             _validate_range(dst, 0, m_out, "dst")

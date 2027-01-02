@@ -1260,6 +1260,32 @@ def test_b4_legacy_three_symbol_lib_fallbacks_and_gather_non_mult4_h256(monkeypa
             pad_to_valid=torch.tensor([0, 1], dtype=torch.int32), validate_indices=False,
         )
 
+    # 5) Regression checks for B1 (gather_to_padded tok=None > len(q_x)), B2 (swiglu_valid/swiglu src=None > len(gu)),
+    #    and B3 (gather dst=None + pad_to_valid matches identically on 7-symbol and legacy 3-symbol libs)
+    for vi in (True, False):
+        with pytest.raises(ValueError):
+            ops_full.gather_to_padded(q_x[:2], s_x[:2], None, torch.arange(3, dtype=torch.int64), 3, validate_indices=vi)
+        with pytest.raises(ValueError):
+            ops_legacy.gather_to_padded(q_x[:2], s_x[:2], None, torch.arange(3, dtype=torch.int64), 3, validate_indices=vi)
+        with pytest.raises(ValueError):
+            ops_full.swiglu_valid(gu_asym[:2], False, 0, dst=torch.arange(3, dtype=torch.int64), rows=3, validate_indices=vi)
+        with pytest.raises(ValueError):
+            ops_legacy.swiglu_valid(gu_asym[:2], False, 0, dst=torch.arange(3, dtype=torch.int64), rows=3, validate_indices=vi)
+        with pytest.raises(ValueError):
+            ops_full.swiglu(gu_asym[:2], False, 0, None, torch.arange(3, dtype=torch.int64), 3, validate_indices=vi)
+    with pytest.raises(ValueError):
+        fused_ops.gather_to_padded_fp8(q_x[:2], s_x[:2], None, torch.arange(3, dtype=torch.int64), 3)
+
+    for rot_val in (0, 128, 256):
+        gf_q, gf_s = ops_full.gather(x_src, tok, None, 4, rot_val, False, pad_to_valid=p2v)
+        gl_q, gl_s = ops_legacy.gather(x_src, tok, None, 4, rot_val, False, pad_to_valid=p2v)
+        assert torch.equal(gf_q.view(torch.uint8), gl_q.view(torch.uint8))
+        assert torch.equal(gf_s, gl_s)
+        # Padding rows 1 and 3 must be zeroed with scale=1.0, active rows 0 and 2 populated
+        assert (gf_q.view(torch.uint8)[1] == 0).all() and (gf_q.view(torch.uint8)[3] == 0).all()
+        assert gf_s[1].item() == 1.0 and gf_s[3].item() == 1.0
+        assert (gf_q.view(torch.uint8)[0] != 0).any() and (gf_q.view(torch.uint8)[2] != 0).any()
+
 
 def test_b5_expert_stream_async_event_h2d_timing_no_sync_in_acquire():
     events_log: list[str] = []

@@ -553,12 +553,12 @@ __global__ void layout_fill_tables_kernel(
     int32_t po = padded_offsets[e];
     int32_t vo = valid_offsets[e];
 
-    for (int32_t j = (int32_t)threadIdx.x; j < p; j += (int32_t)blockDim.x) {
-        int32_t pad_idx = po + j;
+    for (int64_t j = (int64_t)threadIdx.x; j < (int64_t)p; j += (int64_t)blockDim.x) {
+        int64_t pad_idx = (int64_t)po + j;
         ids_out[pad_idx] = e;
-        if (j < c) {
-            dst_row_out[vo + j] = (int64_t)pad_idx;
-            pad_to_valid_out[pad_idx] = vo + j;
+        if (j < (int64_t)c) {
+            dst_row_out[(int64_t)vo + j] = pad_idx;
+            pad_to_valid_out[pad_idx] = (int32_t)((int64_t)vo + j);
         } else {
             pad_to_valid_out[pad_idx] = -1;
         }

@@ -184,6 +184,8 @@ def gather_to_padded_fp8(
         )
         if n_valid > m_pad:
             raise ValueError("gather_to_padded_fp8 requires n_valid <= m_pad")
+        if tok_idx is None and n_valid > len(q_u8):
+            raise ValueError("gather_to_padded_fp8 requires n_valid <= len(q_x) when tok_idx is None")
         if m_pad == 0:
             return out_q.view(torch.float8_e4m3fn), out_s
         src_long = None if tok_idx is None else tok_idx.long()
