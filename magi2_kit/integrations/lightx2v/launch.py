@@ -37,7 +37,10 @@ def run_worker(profile, cfg, infer):
     if lora_cfg:
         from .lora import LoraAdapter
 
-        lora = LoraAdapter(lora_cfg["path"], lora_scale=lora_cfg.get("lora_scale", lora_cfg["scale"]))
+        lora = LoraAdapter(
+            lora_cfg["path"],
+            lora_scale=lora_cfg.get("lora_scale", lora_cfg.get("scale", 1.0)),
+        )
     if profile["backend"] != "musa_mp31" or profile["policy"] == "full-fp8-channel":
         if lora is None:
             return infer()
@@ -79,6 +82,7 @@ def run_worker(profile, cfg, infer):
             native=profile["native"],
         )
     stats = None
+    profiler = None
     with ExitStack() as stack:
         if recipe["policy"] == BACKBONE:
             from lightx2v.models.networks.magi2.weights.common import Magi2MultiHeadMoEWeights
@@ -91,6 +95,10 @@ def run_worker(profile, cfg, infer):
 
             stats = RoutingCounters()
             stack.enter_context(stats.observe(Magi2Runner, Magi2EulerScheduler))
+        if profile.get("profile_moe_dir"):
+            from .moe_profiler import MoeProfiler
+
+            profiler = MoeProfiler()
         stack.enter_context(
             hooks(
                 Magi2Model,
@@ -103,12 +111,15 @@ def run_worker(profile, cfg, infer):
                 runner_cls=Magi2Runner,
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
+                profiler=profiler,
                 lora=lora,
             )
         )
         result = infer()
         if stats is not None:
             stats.save(profile["stats_dir"], int(os.environ["RANK"]), recipe["heads"])
+        if profiler is not None:
+            profiler.save_rank(profile["profile_moe_dir"], int(os.environ["RANK"]))
         return result
 
 

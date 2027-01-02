@@ -264,10 +264,27 @@ def validate_grouped_mm_inputs(
     return rows, num_experts, n, k
 
 
+def padded_counts(counts: torch.Tensor, alignment: int) -> torch.Tensor:
+    """Round each expert row count up to a multiple of ``alignment``."""
+    if alignment <= 1:
+        return counts
+    return ((counts + alignment - 1) // alignment) * alignment
+
+
+def padded_rows(counts: torch.Tensor, alignment: int) -> int:
+    """Return total rows after rounding each expert count up to ``alignment``."""
+    return int(padded_counts(counts, alignment).sum().item())
+
+
 class Magi2Backend(ABC):
     """Abstract execution backend for MAGI-2 MoE kernels."""
 
     name: str = "base"
+
+    def alignment(self, kind: str, *, a8: bool = True) -> int:
+        """Per-expert row alignment required by this backend for ``kind`` (1 if unpadded)."""
+        del kind, a8
+        return 1
 
     @abstractmethod
     def grouped_mm(

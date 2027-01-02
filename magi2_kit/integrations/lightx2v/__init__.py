@@ -103,6 +103,7 @@ def add_arguments(parser, *, serving=False):
         task="t2av",
         output="magi2.mp4",
         router_stats_out=None,
+        profile_moe=None,
         extra=[],
     )
     parser.add_argument("--profile", required=True)
@@ -131,6 +132,11 @@ def add_arguments(parser, *, serving=False):
         inp.add_argument("--requests-json", type=Path, help="run a JSON array on one resident runner")
         parser.add_argument(
             "--router-stats-out", type=Path, help="write aggregated per-step router decisions"
+        )
+        parser.add_argument(
+            "--profile-moe",
+            type=Path,
+            help="write per-rank MoE stage timings and padding ratios to JSON",
         )
         parser.add_argument("--output", default="magi2.mp4")
     parser.add_argument("--resident-moe-layers", type=int, help="stream profiles only, 0 to 36")
@@ -286,16 +292,26 @@ def run(args):
         if extra or args.output != "magi2.mp4" or args.task != "t2av":
             raise ValueError("put task, output and request options in --requests-json")
         jobs = read_requests(args.requests_json, cfg["taylor_skip_steps"], default_steps=args.steps)
-    if args.router_stats_out:
-        if not musa or profile["policy"] == "full-fp8-channel":
-            raise ValueError("--router-stats-out requires a kit routed MUSA checkpoint")
+    if args.router_stats_out or args.profile_moe:
         reserved = (
             [Path(job["save_result_path"]) for job in jobs] + [args.requests_json.resolve()]
             if jobs
             else [Path(args.output).resolve()]
         )
-        if args.router_stats_out.resolve() in reserved:
-            raise ValueError("router statistics must have a separate output file")
+        if args.router_stats_out:
+            if not musa or profile["policy"] == "full-fp8-channel":
+                raise ValueError("--router-stats-out requires a kit routed MUSA checkpoint")
+            if args.router_stats_out.resolve() in reserved:
+                raise ValueError("router statistics must have a separate output file")
+            reserved.append(args.router_stats_out.resolve())
+        if args.profile_moe:
+            if not musa or profile["policy"] in ("full-fp8-channel", "experts-fp8-channel"):
+                raise ValueError(
+                    "--profile-moe requires a kit-managed MUSA routed checkpoint "
+                    "(not full-fp8-channel or experts-fp8-channel)"
+                )
+            if args.profile_moe.resolve() in reserved:
+                raise ValueError("MoE profile must have a separate output file")
     if args.dry_run:
         print(
             json.dumps(
@@ -304,6 +320,7 @@ def run(args):
                     "config": cfg,
                     "requests": len(jobs) if jobs else 1,
                     "router_stats": bool(args.router_stats_out),
+                    "profile_moe": bool(args.profile_moe),
                 },
                 indent=2,
             )
@@ -326,6 +343,8 @@ def run(args):
             profile["requests_file"] = str(queue)
         if args.router_stats_out:
             profile["stats_dir"] = tmp
+        if args.profile_moe:
+            profile["profile_moe_dir"] = tmp
         if args.serving:
             profile["server"]["stop_file"] = str(Path(tmp) / "stop")
         env["MAGI2_KIT_PROFILE"] = json.dumps(profile)
@@ -371,4 +390,8 @@ def run(args):
             from .router_stats import merge_stats
 
             merge_stats(tmp, profile["world_size"], args.router_stats_out, len(jobs) if jobs else 1)
+        if status == 0 and args.profile_moe:
+            from .moe_profiler import merge_profiles
+
+            merge_profiles(tmp, profile["world_size"], args.profile_moe)
         return status

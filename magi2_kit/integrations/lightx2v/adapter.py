@@ -2,14 +2,19 @@
 
 from bisect import bisect_left
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
 
+from ...backends.base import padded_rows
 from ...quantize.policy import EXPERT
 from .decode import DecodeGuard, decode_hooks
+from .moe_profiler import stage_timer
 from .streaming import Bank, ExpertStream, Layer
+
+_W13_BUDGET_BYTES = 2**30
 
 
 def _interleave(x):
@@ -131,9 +136,9 @@ class ResidentAdapter:
             src_to_dst = {}
             layer = unit.split(".")[-1]
             hot = self.recipe["hot"].get(layer, [])
-            a, b = bisect_left(hot, start), bisect_left(hot, end)
+            a, b, local_hot = _slice_hot_range(hot, start, end)
             split = bool(hot) and len(hot) < self.recipe["heads"] * self.recipe["experts"]
-            self.local_hot = [i - start for i in hot[a:b]] if split else []
+            self.local_hot = local_hot if split else []
             for path, pairs in units[unit].items():
                 with safe_open(path, framework="pt", device="cpu") as f:
                     for src, dst in pairs:
@@ -206,30 +211,151 @@ class ResidentAdapter:
         return {prefix + "w13_weight": w13, prefix + "w2": w2}
 
 
-def _routed(tokens, gate, bias, layer, backend, a8, stats=None):
+def _slice_hot_range(hot: list[int], lo: int, hi: int) -> tuple[int, int, list[int]]:
+    """Locate strictly increasing hot expert indices within ``[lo, hi)``."""
+    if any(hot[i] >= hot[i + 1] for i in range(len(hot) - 1)):
+        raise ValueError("hot expert indices must be strictly increasing")
+    a, b = bisect_left(hot, lo), bisect_left(hot, hi)
+    return a, b, [idx - lo for idx in hot[a:b]]
+
+
+def _layer_alignment(layer: Layer, backend, a8: bool) -> int:
+    return max(
+        (
+            backend.alignment(kind, a8=a8 or kind.startswith("fp"))
+            for bank in layer.banks
+            for kind in (bank.up_kind, bank.down_kind)
+        ),
+        default=1,
+    )
+
+
+def _plan_moe_chunks(
+    num_tokens: int,
+    num_heads: int,
+    num_experts: int,
+    up_width: int,
+    alignment: int,
+) -> tuple[int, int]:
+    """Choose (head_group, token_chunk) within the W13 BF16 output budget.
+
+    For padded formats (alignment > 1), accounts for worst-case per-expert
+    alignment padding so W13 output stays strictly within ``_W13_BUDGET_BYTES``,
+    slicing heads before tokens to keep rows per expert high across EP sizes.
+    """
+    if num_tokens <= 0 or num_heads <= 0:
+        return max(1, num_heads), max(1, num_tokens)
+    if alignment <= 1:
+        max_token_heads = max(1, _W13_BUDGET_BYTES // (8 * up_width * 2))
+        return num_heads, max(1, max_token_heads // num_heads)
+    max_padded_rows = max(alignment, _W13_BUDGET_BYTES // (up_width * 2))
+    per_head_worst = num_tokens * 8 + min(num_tokens * 8, num_experts) * (alignment - 1)
+    if per_head_worst <= max_padded_rows:
+        head_group = min(num_heads, max_padded_rows // per_head_worst)
+        return head_group, num_tokens
+    max_t = max(
+        1,
+        max_padded_rows // (8 * alignment),
+        (max_padded_rows - num_experts * (alignment - 1)) // 8,
+    )
+    n_chunks = (num_tokens + max_t - 1) // max_t
+    token_chunk = (num_tokens + n_chunks - 1) // n_chunks
+    return 1, token_chunk
+
+
+def _slice_scale(scale, lo: int, hi: int):
+    if scale is None:
+        return None
+    if isinstance(scale, tuple):
+        return tuple(s[lo:hi] for s in scale)
+    return scale[lo:hi]
+
+
+def _slice_bank(bank: Bank, lo: int, hi: int) -> Bank:
+    return Bank(
+        bank.up_kind,
+        bank.down_kind,
+        bank.up[lo:hi],
+        _slice_scale(bank.up_scale, lo, hi),
+        bank.down[lo:hi],
+        _slice_scale(bank.down_scale, lo, hi),
+    )
+
+
+def _slice_layer_heads(layer: Layer, h0: int, h1: int, num_experts: int) -> Layer:
+    lo_e = h0 * num_experts
+    hi_e = h1 * num_experts
+    if len(layer.banks) == 1:
+        return replace(layer, banks=[_slice_bank(layer.banks[0], lo_e, hi_e)], hot=[])
+    if len(layer.banks) == 2:
+        a, b, local_hot = _slice_hot_range(layer.hot, lo_e, hi_e)
+        cold_lo, cold_hi = lo_e - a, hi_e - b
+        banks = []
+        if cold_hi > cold_lo:
+            banks.append(_slice_bank(layer.banks[0], cold_lo, cold_hi))
+        if b > a:
+            banks.append(_slice_bank(layer.banks[1], a, b))
+        sub_hot = local_hot if len(banks) == 2 else []
+        return replace(layer, banks=banks, hot=sub_hot)
+    raise ValueError(f"unsupported bank count {len(layer.banks)}")
+
+
+def _routed(
+    tokens,
+    gate,
+    bias,
+    layer,
+    backend,
+    a8,
+    stats=None,
+    *,
+    profiler=None,
+    head_start=0,
+    total_heads=None,
+):
     t, h, d = tokens.shape
     if not t:
         return torch.empty_like(tokens)
     e = gate.numel() // (h * d)
-    ids, weights = backend.route(tokens, gate.reshape(h, e, d), bias.reshape(h, e))
+    with stage_timer(profiler, "route", tokens.device):
+        ids, weights = backend.route(
+            tokens, gate.reshape(h, e, d), None if bias is None else bias.reshape(h, e)
+        )
     local_ids = ids if stats is not None else None
-    ids = (ids + torch.arange(h, device=tokens.device)[:, None, None] * e).flatten()
-    x = tokens.transpose(0, 1).reshape(h * t, d)
-    if len(layer.banks) == 2:
-        indices = torch.arange(h * e, device=x.device)
-        mask = torch.zeros(h * e, dtype=torch.bool, device=x.device)
-        mask[layer.hot] = True
-        indices = torch.cat([indices[~mask], indices[mask]])
-        inverse = torch.empty_like(indices)
-        inverse[indices] = torch.arange(len(indices), device=x.device)
-        ids = inverse[ids]
-    sorted_ids, order = ids.sort()
-    counts = torch.bincount(sorted_ids, minlength=h * e).int()
+    with stage_timer(profiler, "layout", tokens.device):
+        if h == 1:
+            ids = ids.flatten()
+        else:
+            ids = (ids + torch.arange(h, device=tokens.device)[:, None, None] * e).flatten()
+        x = tokens.transpose(0, 1).reshape(h * t, d)
+        if len(layer.banks) == 2:
+            indices = torch.arange(h * e, device=x.device)
+            mask = torch.zeros(h * e, dtype=torch.bool, device=x.device)
+            mask[layer.hot] = True
+            indices = torch.cat([indices[~mask], indices[mask]])
+            inverse = torch.empty_like(indices)
+            inverse[indices] = torch.arange(len(indices), device=x.device)
+            ids = inverse[ids]
+        sorted_ids, order = ids.sort()
+        counts = torch.bincount(sorted_ids, minlength=h * e).int()
     if stats is not None:
         original_counts = counts[inverse] if len(layer.banks) == 2 else counts
-        stats.record(layer, local_ids, weights, e, original_counts)
+        stats.record(
+            layer,
+            local_ids,
+            weights,
+            e,
+            original_counts,
+            head_start=head_start,
+            total_heads=total_heads,
+        )
     if a8 and len(layer.banks) == 1 and hasattr(backend, "try_fused"):
-        result = backend.try_fused(x, counts, order, weights, layer.banks[0], layer.rotation)
+        if profiler is not None:
+            result = backend.try_fused(
+                x, counts, order, weights, layer.banks[0], layer.rotation, profiler=profiler
+            )
+        else:
+            result = backend.try_fused(x, counts, order, weights, layer.banks[0], layer.rotation)
         if result is not None:
             return result.view(h, t, d).transpose(0, 1).to(tokens.dtype).contiguous()
     rows = order // 8
@@ -238,6 +364,17 @@ def _routed(tokens, gate, bias, layer, backend, a8, stats=None):
     for bank in layer.banks:
         lens = counts[base : base + len(bank.up)]
         stop = len(rows) if len(layer.banks) == 1 else offset + int(lens.sum())
+        bank_real = stop - offset
+        if profiler is not None:
+            up_align = backend.alignment(bank.up_kind, a8=a8 or bank.up_kind.startswith("fp"))
+            down_align = backend.alignment(bank.down_kind, a8=a8 or bank.down_kind.startswith("fp"))
+            profiler.record_rows(
+                bank_real,
+                bank_real if up_align <= 1 else padded_rows(lens, up_align),
+                bank_real if down_align <= 1 else padded_rows(lens, down_align),
+                up_kind=bank.up_kind,
+                down_kind=bank.down_kind,
+            )
         if stop > offset:
 
             def mm(activation, q, s, kind, lens=lens):
@@ -251,16 +388,28 @@ def _routed(tokens, gate, bias, layer, backend, a8, stats=None):
                     a8=a8 or kind.startswith("fp"),
                 )
 
-            gu = mm(x.index_select(0, rows[offset:stop]), bank.up, bank.up_scale, bank.up_kind)
-            if bank.up_kind != "fp8_channel":
-                gu = _interleave(gu)
-            act = backend.swiglu7(gu)
+            with stage_timer(profiler, "gather_w13", x.device):
+                gathered = x.index_select(0, rows[offset:stop])
+            with stage_timer(profiler, "w13_gemm", x.device):
+                gu = mm(gathered, bank.up, bank.up_scale, bank.up_kind)
+            del gathered
+            with stage_timer(profiler, "swiglu_w2", x.device):
+                if bank.up_kind != "fp8_channel":
+                    gu = _interleave(gu)
+                act = backend.swiglu7(gu)
             del gu
-            y[order[offset:stop]] = mm(act, bank.down, bank.down_scale, bank.down_kind).to(y.dtype)
+            with stage_timer(profiler, "w2_gemm", x.device):
+                down_out = mm(act, bank.down, bank.down_scale, bank.down_kind).to(y.dtype)
+            del act
+            with stage_timer(profiler, "combine", x.device):
+                y[order[offset:stop]] = down_out
+            del down_out
         base += len(bank.up)
         offset = stop
-    out = (y.view(h, t, 8, d).float() * weights.unsqueeze(-1)).sum(2)
-    return out.transpose(0, 1).to(tokens.dtype).contiguous()
+    with stage_timer(profiler, "combine", x.device):
+        out = (y.view(h, t, 8, d).float() * weights.unsqueeze(-1)).sum(2)
+        out = out.transpose(0, 1).to(tokens.dtype).contiguous()
+    return out
 
 
 @contextmanager
@@ -287,6 +436,7 @@ def hooks(
     resident=None,
     runner_cls=None,
     stats=None,
+    profiler=None,
     lora=None,
 ):
     """Scoped changes to the current torchrun worker, restored on all exit paths."""
@@ -389,33 +539,108 @@ def hooks(
         ):
             channel_layer = layer
             try:
-                return original_ops[0](
-                    tokens,
-                    gate3,
-                    gate_fp32,
-                    expert_bias,
-                    w13,
-                    w2,
-                    top_k,
-                    route_scale,
-                    route_norm,
-                    score_func,
-                    num_heads,
-                    num_experts,
-                    first.up_scale,
-                    first.down_scale,
-                    activation_qmax,
-                    reference_precision,
-                )
+                with stage_timer(profiler, "upstream_fp8_channel", tokens.device):
+                    out = original_ops[0](
+                        tokens,
+                        gate3,
+                        gate_fp32,
+                        expert_bias,
+                        w13,
+                        w2,
+                        top_k,
+                        route_scale,
+                        route_norm,
+                        score_func,
+                        num_heads,
+                        num_experts,
+                        first.up_scale,
+                        first.down_scale,
+                        activation_qmax,
+                        reference_precision,
+                    )
             finally:
                 channel_layer = None
+            if profiler is not None and tokens.shape[0] > 0:
+                m_real = tokens.shape[0] * num_heads * top_k
+                profiler.record_call(
+                    head_group=num_heads,
+                    token_chunk=tokens.shape[0],
+                    num_chunks=1,
+                    formats=[(first.up_kind, first.down_kind)],
+                )
+                profiler.record_rows(
+                    m_real,
+                    m_real,
+                    m_real,
+                    up_kind=first.up_kind,
+                    down_kind=first.down_kind,
+                )
+            return out
         if (top_k, route_norm, score_func) != (8, True, "sigmoid") or abs(route_scale - 5.16) > 1e-5:
             raise ValueError("unsupported routing parameters")
-        chunk = max(1, 2**30 // (num_heads * 8 * first.up.shape[1] * 2))
+        num_tokens = tokens.shape[0]
+        if not num_tokens:
+            return torch.empty_like(tokens)
+        head_group, token_chunk = _plan_moe_chunks(
+            num_tokens,
+            num_heads,
+            num_experts,
+            first.up.shape[1],
+            _layer_alignment(layer, backend, a8),
+        )
+        if profiler is not None:
+            num_h_chunks = (num_heads + head_group - 1) // head_group
+            num_t_chunks = (num_tokens + token_chunk - 1) // token_chunk
+            profiler.record_call(
+                head_group=head_group,
+                token_chunk=token_chunk,
+                num_chunks=num_h_chunks * num_t_chunks,
+                formats=[(b.up_kind, b.down_kind) for b in layer.banks],
+            )
         out = torch.empty_like(tokens)
         with stream.acquire(layer) if stream is not None else nullcontext(layer) as active:
-            for dst, x in zip(out.split(chunk), tokens.split(chunk)):
-                dst.copy_(_routed(x, gate_fp32, expert_bias, active, backend, a8, stats))
+            if head_group >= num_heads:
+                for dst, x in zip(out.split(token_chunk), tokens.split(token_chunk)):
+                    dst.copy_(
+                        _routed(
+                            x,
+                            gate_fp32,
+                            expert_bias,
+                            active,
+                            backend,
+                            a8,
+                            stats,
+                            profiler=profiler,
+                        )
+                    )
+            else:
+                d = tokens.shape[2]
+                gate_heads = gate_fp32.reshape(num_heads, num_experts, d)
+                bias_heads = (
+                    None if expert_bias is None else expert_bias.reshape(num_heads, num_experts)
+                )
+                for h0 in range(0, num_heads, head_group):
+                    h1 = min(h0 + head_group, num_heads)
+                    sub_layer = _slice_layer_heads(active, h0, h1, num_experts)
+                    gate_h = gate_heads[h0:h1]
+                    bias_h = None if bias_heads is None else bias_heads[h0:h1]
+                    tok_h = tokens[:, h0:h1]
+                    out_h = out[:, h0:h1]
+                    for dst, x in zip(out_h.split(token_chunk), tok_h.split(token_chunk)):
+                        dst.copy_(
+                            _routed(
+                                x,
+                                gate_h,
+                                bias_h,
+                                sub_layer,
+                                backend,
+                                a8,
+                                stats,
+                                profiler=profiler,
+                                head_start=h0,
+                                total_heads=num_heads,
+                            )
+                        )
         return out
 
     with ExitStack() as stack:

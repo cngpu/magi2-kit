@@ -37,26 +37,41 @@ class RoutingCounters:
         ):
             yield
 
-    def record(self, layer, ids, weights, experts, counts=None):
+    def record(
+        self,
+        layer,
+        ids,
+        weights,
+        experts,
+        counts=None,
+        *,
+        head_start=0,
+        total_heads=None,
+    ):
         import torch
 
         if self.step is None:
             raise RuntimeError("routing outside a scheduler step")
         heads = ids.shape[0]
+        full_heads = heads if total_heads is None else total_heads
         key = (layer.index, self.stage, self.step, layer.head_offset)
         if key not in self.data:
-            shape = (heads, experts)
+            shape = (full_heads, experts)
             self.data[key] = (
                 torch.zeros(shape, dtype=torch.int64, device=ids.device),
                 torch.zeros(shape, dtype=torch.float32, device=ids.device),
             )
         hits, mass = self.data[key]
+        if hits.shape[0] != full_heads:
+            raise ValueError("inconsistent local head count for router stats")
+        hits_slice = hits[head_start : head_start + heads]
+        mass_slice = mass[head_start : head_start + heads]
         local = ids.reshape(heads, -1).long()
         if counts is None:
-            hits.scatter_add_(1, local, torch.ones_like(local))
+            hits_slice.scatter_add_(1, local, torch.ones_like(local))
         else:
-            hits.add_(counts.view_as(hits))
-        mass.scatter_add_(1, local, weights.detach().reshape(heads, -1).float())
+            hits_slice.add_(counts.view_as(hits_slice))
+        mass_slice.scatter_add_(1, local, weights.detach().reshape(heads, -1).float())
 
     def save(self, root, rank, heads):
         if not self.data:
