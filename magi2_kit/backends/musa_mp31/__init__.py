@@ -14,14 +14,15 @@ def _layout(counts, rows, kind):
     if alignment == 1:
         return counts, None, rows
     padded = (counts + alignment - 1) // alignment * alignment
+    m_pad = int(padded.sum().item())
     e = torch.arange(len(counts), device=counts.device, dtype=torch.int32)
-    ids = torch.repeat_interleave(e, padded)
+    ids = torch.repeat_interleave(e, padded, output_size=m_pad)
     gap = padded - counts
     before = gap.cumsum(0) - gap
     index = torch.arange(rows, device=counts.device) + torch.repeat_interleave(
         before, counts, output_size=rows
     )
-    return ids, index, len(ids)
+    return ids, index, m_pad
 
 
 def _prepared(gemm, lhs, q, scale, layout, kind):
@@ -39,7 +40,11 @@ def _prepared(gemm, lhs, q, scale, layout, kind):
         )
     else:
         fp4 = kind == "fp4_g32"
-        factors = tuple(r.contiguous() for r in scale) if fp4 else scale.bfloat16().contiguous()
+        factors = (
+            tuple(r.contiguous() for r in scale)
+            if fp4
+            else (scale if scale.dtype == torch.bfloat16 else scale.bfloat16()).contiguous()
+        )
         gemm.ragged_moe_gemm_mixed_dtype(
             lhs,
             (q.view(torch.int8), factors),
@@ -80,23 +85,34 @@ def mate_mm(gemm, x, q, scale, counts, kind):
     return (output if index is None else output.index_select(0, index)).to(x.dtype)
 
 
-def fused_routed(gemm, x, counts, order, weights, bank, rotation, *, native=None):
+def fused_routed(gemm, x, counts, order, weights, bank, rotation, *, native=None, profiler=None):
     """Feed quantized epilogues directly into MATE. W13 is gate-then-up."""
     up, down = bank.up_kind, bank.down_kind
     rows = len(order)
     if rows != len(x) * 8 or weights.numel() != rows:
         raise ValueError("expected exactly eight routes per input")
+    t0 = profiler.begin(x.device) if profiler is not None else 0.0
     u = _layout(counts, rows, up)
     d = u if up == down else _layout(counts, rows, down)
     tok = order // 8
+    if profiler is not None:
+        profiler.end("layout", t0, x.device)
+        profiler.record_rows(rows, u[2], d[2])
+        t0 = profiler.begin(x.device)
     if native is not None:
         lhs = native.gather(x, tok, u[1], u[2], rotation if u[1] is not None else 0, u[1] is None)
     elif u[1] is None:
         lhs = fused_ops.fused_gather_fp8_block128(x, tok)
     else:
         lhs = fused_ops.fused_gather_fwht_pad_fp8_token(x, tok, u[1], u[2], rotation)
+    if profiler is not None:
+        profiler.end("gather_w13", t0, x.device)
+        t0 = profiler.begin(x.device)
     gu = _prepared(gemm, lhs, bank.up, bank.up_scale, u[0], up)
     del lhs
+    if profiler is not None:
+        profiler.end("w13_gemm", t0, x.device)
+        t0 = profiler.begin(x.device)
     # Symmetric policies keep the same padded layout across both GEMMs.
     src, dst = (None, None) if u is d else (u[1], d[1])
     if native is not None:
@@ -108,16 +124,26 @@ def fused_routed(gemm, x, counts, order, weights, bank, rotation, *, native=None
             gu, rotation, interleaved=False, pad_dst_idx=dst, M_pad=d[2]
         )
     del gu
+    if profiler is not None:
+        profiler.end("swiglu_w2", t0, x.device)
+        t0 = profiler.begin(x.device)
     y = _prepared(gemm, hidden, bank.down, bank.down_scale, d[0], down)
     del hidden
+    if profiler is not None:
+        profiler.end("w2_gemm", t0, x.device)
+        t0 = profiler.begin(x.device)
     reverse = torch.empty_like(order)
     idx = torch.arange(rows, device=x.device) if d[1] is None or native is None else d[1]
     reverse.scatter_(0, order, idx)
     if native is not None:
-        return native.combine(y, reverse, weights)
-    return fused_ops.fused_unpad_weighted_combine(
-        y, d[1], tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
-    )
+        out = native.combine(y, reverse, weights)
+    else:
+        out = fused_ops.fused_unpad_weighted_combine(
+            y, d[1], tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
+        )
+    if profiler is not None:
+        profiler.end("combine", t0, x.device)
+    return out
 
 
 class MusaMp31Backend(MusaBackend):
@@ -126,7 +152,7 @@ class MusaMp31Backend(MusaBackend):
         self.fused_moe = fused_moe
         self.native = native
 
-    def try_fused(self, x, counts, order, weights, bank, rotation):
+    def try_fused(self, x, counts, order, weights, bank, rotation, *, profiler=None):
         if not (
             self.fused_moe
             and self.prefer_mate
@@ -146,7 +172,9 @@ class MusaMp31Backend(MusaBackend):
             if self.native and bank.up.shape[1] == 4096 and bank.down.shape[1] == 512
             else None
         )
-        return fused_routed(gemm, x, counts, order, weights, bank, rotation, native=native)
+        return fused_routed(
+            gemm, x, counts, order, weights, bank, rotation, native=native, profiler=profiler
+        )
 
 
 def mate_route(fused_gate, tokens, gate, bias):

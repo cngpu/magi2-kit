@@ -66,6 +66,7 @@ def run_worker(profile, cfg, infer):
             native=profile["native"],
         )
     stats = None
+    profiler = None
     with ExitStack() as stack:
         if recipe["policy"] == BACKBONE:
             from lightx2v.models.networks.magi2.weights.common import Magi2MultiHeadMoEWeights
@@ -78,6 +79,10 @@ def run_worker(profile, cfg, infer):
 
             stats = RoutingCounters()
             stack.enter_context(stats.observe(Magi2Runner, Magi2EulerScheduler))
+        if profile.get("profile_moe_dir"):
+            from .moe_profiler import MoeProfiler
+
+            profiler = MoeProfiler()
         stack.enter_context(
             hooks(
                 Magi2Model,
@@ -90,11 +95,14 @@ def run_worker(profile, cfg, infer):
                 runner_cls=Magi2Runner,
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
+                profiler=profiler,
             )
         )
         result = infer()
         if stats is not None:
             stats.save(profile["stats_dir"], int(os.environ["RANK"]), recipe["heads"])
+        if profiler is not None:
+            profiler.save_rank(profile["profile_moe_dir"], int(os.environ.get("RANK", "0")))
         return result
 
 
