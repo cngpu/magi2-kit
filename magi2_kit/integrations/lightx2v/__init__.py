@@ -1,6 +1,7 @@
 """Translate kit profiles to native LightX2V startup configuration."""
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import yaml
 from ...checkpoint.manifest import verify_directory
 from ...formats import BACKBONE
 from . import taylor
+from .lora import LoraSpec
 
 VARIANTS = {
     BACKBONE: "fp4_e2m1_g32",
@@ -108,6 +110,13 @@ def add_arguments(parser, *, serving=False):
     parser.add_argument("--model-path", type=Path, default=Path("/data/models/MAGI-2"))
     parser.add_argument("--base", type=Path, help="explicit DiT variant directory")
     parser.add_argument("--text-encoder", type=Path)
+    parser.add_argument("--lora", type=Path, help="LoRA .safetensors file or directory to merge on load")
+    parser.add_argument(
+        "--lora-scale", type=float, default=1.0, help="multiplier applied to LoRA metadata scale"
+    )
+    parser.add_argument(
+        "--steps", type=int, help="override diffusion inference steps (e.g. 6 for distilled LoRA)"
+    )
     skip = parser.add_mutually_exclusive_group()
     skip.add_argument("--taylor-cache", action="store_true", help="skip steps 5,8,11,14")
     skip.add_argument("--taylor-skip-steps", help="one-based, comma-separated steps")
@@ -208,9 +217,49 @@ def run(args):
         )
     ):
         raise ValueError("expected Qwen checkpoint")
+    if not math.isfinite(args.lora_scale):
+        raise ValueError("--lora-scale must be a finite number")
+    if args.lora is None and args.lora_scale != 1.0:
+        raise ValueError("--lora-scale requires --lora")
+    lora_spec = None
+    if args.lora is not None:
+        lora_spec = LoraSpec.from_path(args.lora, lora_scale=args.lora_scale)
+        profile["lora"] = lora_spec.summary()
+    if args.steps is not None and args.steps < 1:
+        raise ValueError("--steps must be a positive integer")
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     if any(x.split("=")[0] in {"--config_json", "--model_path", "--model_cls"} for x in extra):
         raise ValueError("pass kit model and config options before --")
+    extra_steps = None
+    for i, value in enumerate(extra):
+        if value.split("=")[0] == "--infer_steps":
+            extra_steps = int(
+                value.split("=", 1)[1] if "=" in value else (extra[i + 1] if i + 1 < len(extra) else "")
+            )
+            if extra_steps < 1:
+                raise ValueError("--infer_steps must be a positive integer")
+    if args.steps is not None and extra_steps is not None and args.steps != extra_steps:
+        raise ValueError("conflicting --steps and --infer_steps")
+    steps = (
+        args.steps
+        if args.steps is not None
+        else (extra_steps if extra_steps is not None else taylor.DEFAULT_STEPS)
+    )
+    progressive = any(
+        x == "--progressive_resolution"
+        or (
+            x.startswith("--progressive_resolution=")
+            and x.split("=", 1)[1].lower() not in ("false", "0")
+        )
+        for x in extra
+    )
+    if progressive and steps != taylor.DEFAULT_STEPS:
+        raise ValueError(
+            f"progressive_resolution requires {taylor.DEFAULT_STEPS} steps "
+            f"(incompatible with --steps != {taylor.DEFAULT_STEPS})"
+        )
+    if args.steps is not None:
+        cfg.setdefault("request_defaults", {})["infer_steps"] = args.steps
     if args.serving:
         if not 1 <= args.port <= 65535:
             raise ValueError("expected port 1..65535")
@@ -219,26 +268,24 @@ def run(args):
             "port": args.port,
             "output_dir": str(args.output_dir.resolve()),
             "profile": args.profile,
+            "default_steps": steps,
+            **({"lora": lora_spec.public_summary()} if lora_spec is not None else {}),
         }
-    steps = 16
-    for i, value in enumerate(extra):
-        if value.split("=")[0] == "--infer_steps":
-            steps = int(
-                value.split("=", 1)[1] if "=" in value else (extra[i + 1] if i + 1 < len(extra) else "")
-            )
-    default = list(taylor.DEFAULT) if args.taylor_cache else args.taylor_skip_steps
-    if default is None:
-        default = taylor.resolve({**profile, "infer_steps": steps}, [])
-    cfg["taylor_skip_steps"] = taylor.schedule(default, steps)
-    if "--progressive_resolution" in extra and cfg["taylor_skip_steps"]:
-        raise ValueError("LightX2V disables Taylor during progressive resolution")
+    profile_taylor = {k: profile[k] for k in ("taylor_cache", "taylor_skip_steps") if k in profile}
+    profile_default = taylor.resolve(profile_taylor, []) if profile_taylor else []
+    cli_taylor = {"infer_steps": steps, "progressive_resolution": progressive}
+    if args.taylor_cache:
+        cli_taylor["taylor_cache"] = True
+    elif args.taylor_skip_steps is not None:
+        cli_taylor["taylor_skip_steps"] = args.taylor_skip_steps
+    cfg["taylor_skip_steps"] = taylor.resolve(cli_taylor, profile_default)
     jobs = None
     if args.requests_json:
         from .batch import read_requests
 
         if extra or args.output != "magi2.mp4" or args.task != "t2av":
             raise ValueError("put task, output and request options in --requests-json")
-        jobs = read_requests(args.requests_json, cfg["taylor_skip_steps"])
+        jobs = read_requests(args.requests_json, cfg["taylor_skip_steps"], default_steps=args.steps)
     if args.router_stats_out:
         if not musa or profile["policy"] == "full-fp8-channel":
             raise ValueError("--router-stats-out requires a kit routed MUSA checkpoint")
@@ -301,7 +348,18 @@ def run(args):
             *(
                 []
                 if jobs or args.serving
-                else ["--prompt", args.prompt, "--save_result_path", args.output, *extra]
+                else [
+                    "--prompt",
+                    args.prompt,
+                    "--save_result_path",
+                    args.output,
+                    *(
+                        ["--infer_steps", str(args.steps)]
+                        if args.steps is not None and extra_steps is None
+                        else []
+                    ),
+                    *extra,
+                ]
             ),
         ]
         if args.serving:

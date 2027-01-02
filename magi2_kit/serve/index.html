@@ -60,8 +60,11 @@ a{color:var(--accent);text-decoration:none}#error{color:#ffc2a4}#error:empty,[hi
 <label>帧率<select name="fps"><option>12.5</option><option>25</option></select></label>
 <label>时长（秒）<input type="number" name="seconds" min="0.1" step="0.1" required value="5.2"></label>
 </div>
+<div class="grid">
+<label>采样步数<input type="number" name="infer_steps" min="1" max="100" step="1" value="16" required></label>
 <label>随机种子<input type="number" name="seed" min="0" max="4294967295" value="42" required></label>
-<div class="row"><label class="switch"><input type="checkbox" name="progressive_resolution">渐进分辨率</label><small>720p · 25 fps</small></div>
+</div>
+<div class="row"><label class="switch"><input type="checkbox" name="progressive_resolution">渐进分辨率</label><small>720p · 25 fps · 16 步</small></div>
 <div class="row"><label class="switch"><input type="checkbox" name="taylor_cache">Taylor Cache</label><small id="schedule">跳过 4 步</small></div>
 <button id="send">加入生成队列 &nbsp; ↗</button>
 <div role="alert" id="error"></div>
@@ -98,7 +101,7 @@ a{color:var(--accent);text-decoration:none}#error{color:#ffc2a4}#error:empty,[hi
 <script>
 const el=id=>document.getElementById(id), form=el("form"), f=form.elements;
 const labels={queued:"排队中", running:"生成中", completed:"已完成",failed:"失败",loading:"加载中",ready:"模型就绪",draining:"停止接单"};
-let selected=null,defaults=null,polling=false;
+let selected=null,defaults=null,defaultSteps=16,taylorSchedule=[5,8,11,14],polling=false;
 const jobs=new Map();
 function uploads(){
  for(const input of [f.first_frame,f.references]){
@@ -111,11 +114,16 @@ f.first_frame.onchange=f.references.onchange=uploads;
 el("clear").onclick=()=>{f.references.value=f.first_frame.value="";uploads()};
 function modes(){
  if(f.progressive_resolution.checked){
- f.resolution.value="720p";f.fps.value="25";f.taylor_cache.checked=false;
+ f.resolution.value="720p";f.fps.value="25";f.infer_steps.value="16";f.taylor_cache.checked=false;
  }
- f.taylor_cache.disabled=f.resolution.disabled=f.fps.disabled=f.progressive_resolution.checked;
+ const steps=Number.isFinite(f.infer_steps.valueAsNumber)?f.infer_steps.valueAsNumber:defaultSteps;
+ const minSteps=taylorSchedule.length?Math.max(...taylorSchedule)+1:0;
+ const lowSteps=minSteps>0&&steps<minSteps;
+ if(lowSteps)f.taylor_cache.checked=false;
+ f.resolution.disabled=f.fps.disabled=f.infer_steps.disabled=f.progressive_resolution.checked;
+ f.taylor_cache.disabled=f.progressive_resolution.checked||lowSteps;
 }
-f.progressive_resolution.onchange=modes;
+f.progressive_resolution.onchange=f.infer_steps.oninput=f.infer_steps.onchange=modes;
 function show(id){
  selected=id;const j=jobs.get(id), ready=j.status==="completed";
  el("status").textContent=labels[j.status];el("caption").textContent=j.error||j.prompt;
@@ -136,7 +144,7 @@ async function refresh(){
  el("health").textContent=labels[state.model]||state.model;
  el("dot").classList.toggle("ready",["running","ready"].includes(state.model));
  el("length").textContent="全机等待 "+state.queue_length;
- if(defaults===null){defaults=state.taylor_skip_steps;f.taylor_cache.checked=!!defaults.length;el("schedule").textContent="跳过 "+(defaults.length||4)+" 步";modes()}
+ if(defaults===null){defaults=state.taylor_skip_steps;defaultSteps=state.infer_steps||16;taylorSchedule=state.default_taylor_skip_steps?.length?state.default_taylor_skip_steps:(defaults.length?defaults:[5,8,11,14]);f.infer_steps.value=defaultSteps;f.taylor_cache.checked=!!defaults.length;el("schedule").textContent="跳过 "+taylorSchedule.length+" 步";modes()}
  for(const [id,job] of jobs){
  if(!["queued","running"].includes(job.status))continue;
  const info=await request("/api/jobs/"+id);
@@ -148,7 +156,7 @@ form.onsubmit=async event=>{
  event.preventDefault();el("send").disabled=true;el("error").textContent="";
  try{
  const data=new FormData(form);
- for(const key of ["seconds","seed"])data.set(key,String(f[key].valueAsNumber));
+ for(const key of ["seconds","seed","infer_steps"])data.set(key,String(f[key].valueAsNumber));
  data.set("progressive_resolution",String(f.progressive_resolution.checked));
  data.set("resolution",f.resolution.value);data.set("fps",f.fps.value);
  if(!defaults?.length||!f.taylor_cache.checked)data.set("taylor_cache",String(f.taylor_cache.checked));
