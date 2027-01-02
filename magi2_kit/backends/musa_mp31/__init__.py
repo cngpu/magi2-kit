@@ -1,19 +1,26 @@
 """MATE 0.2.7 mp_31 calls. Keep transport alignment separate from checkpoint layout."""
 
+from contextlib import nullcontext
+
 import torch
 
-from ..base import quantize_activations_fp8
+from ..base import padded_counts, quantize_activations_fp8
 from ..musa import MusaBackend
 from . import fused_ops
 
 ALIGN = {"fp4_g32": 256, "int4_g128": 128, "fp8_block128": 1}
+_NULL_CTX = nullcontext()
+
+
+def _stage(profiler, name: str, device=None):
+    return _NULL_CTX if profiler is None else profiler.stage(name, device)
 
 
 def _layout(counts, rows, kind):
     alignment = ALIGN[kind]
     if alignment == 1:
         return counts, None, rows
-    padded = (counts + alignment - 1) // alignment * alignment
+    padded = padded_counts(counts, alignment)
     m_pad = int(padded.sum().item())
     e = torch.arange(len(counts), device=counts.device, dtype=torch.int32)
     ids = torch.repeat_interleave(e, padded, output_size=m_pad)
@@ -91,58 +98,51 @@ def fused_routed(gemm, x, counts, order, weights, bank, rotation, *, native=None
     rows = len(order)
     if rows != len(x) * 8 or weights.numel() != rows:
         raise ValueError("expected exactly eight routes per input")
-    t0 = profiler.begin(x.device) if profiler is not None else 0.0
-    u = _layout(counts, rows, up)
-    d = u if up == down else _layout(counts, rows, down)
-    tok = order // 8
+    with _stage(profiler, "layout", x.device):
+        u = _layout(counts, rows, up)
+        d = u if up == down else _layout(counts, rows, down)
+        tok = order // 8
     if profiler is not None:
-        profiler.end("layout", t0, x.device)
-        profiler.record_rows(rows, u[2], d[2])
-        t0 = profiler.begin(x.device)
-    if native is not None:
-        lhs = native.gather(x, tok, u[1], u[2], rotation if u[1] is not None else 0, u[1] is None)
-    elif u[1] is None:
-        lhs = fused_ops.fused_gather_fp8_block128(x, tok)
-    else:
-        lhs = fused_ops.fused_gather_fwht_pad_fp8_token(x, tok, u[1], u[2], rotation)
-    if profiler is not None:
-        profiler.end("gather_w13", t0, x.device)
-        t0 = profiler.begin(x.device)
-    gu = _prepared(gemm, lhs, bank.up, bank.up_scale, u[0], up)
+        profiler.record_rows(rows, u[2], d[2], up_kind=up, down_kind=down)
+    with _stage(profiler, "gather_w13", x.device):
+        if native is not None:
+            lhs = native.gather(
+                x, tok, u[1], u[2], rotation if u[1] is not None else 0, u[1] is None
+            )
+        elif u[1] is None:
+            lhs = fused_ops.fused_gather_fp8_block128(x, tok)
+        else:
+            lhs = fused_ops.fused_gather_fwht_pad_fp8_token(x, tok, u[1], u[2], rotation)
+    with _stage(profiler, "w13_gemm", x.device):
+        gu = _prepared(gemm, lhs, bank.up, bank.up_scale, u[0], up)
     del lhs
-    if profiler is not None:
-        profiler.end("w13_gemm", t0, x.device)
-        t0 = profiler.begin(x.device)
     # Symmetric policies keep the same padded layout across both GEMMs.
-    src, dst = (None, None) if u is d else (u[1], d[1])
-    if native is not None:
-        hidden = native.swiglu(gu, d[1] is None, rotation if d[1] is not None else 0, src, dst, d[2])
-    elif d[1] is None:
-        hidden = fused_ops.fused_swiglu7_fp8_block128(gu, interleaved=False, src_idx=src)
-    else:
-        hidden = fused_ops.fused_swiglu7_fwht_fp8_token(
-            gu, rotation, interleaved=False, pad_dst_idx=dst, M_pad=d[2]
-        )
+    with _stage(profiler, "swiglu_w2", x.device):
+        src, dst = (None, None) if u is d else (u[1], d[1])
+        if native is not None:
+            hidden = native.swiglu(
+                gu, d[1] is None, rotation if d[1] is not None else 0, src, dst, d[2]
+            )
+        elif d[1] is None:
+            hidden = fused_ops.fused_swiglu7_fp8_block128(gu, interleaved=False, src_idx=src)
+        else:
+            hidden = fused_ops.fused_swiglu7_fwht_fp8_token(
+                gu, rotation, interleaved=False, pad_dst_idx=dst, M_pad=d[2]
+            )
     del gu
-    if profiler is not None:
-        profiler.end("swiglu_w2", t0, x.device)
-        t0 = profiler.begin(x.device)
-    y = _prepared(gemm, hidden, bank.down, bank.down_scale, d[0], down)
+    with _stage(profiler, "w2_gemm", x.device):
+        y = _prepared(gemm, hidden, bank.down, bank.down_scale, d[0], down)
     del hidden
-    if profiler is not None:
-        profiler.end("w2_gemm", t0, x.device)
-        t0 = profiler.begin(x.device)
-    reverse = torch.empty_like(order)
-    idx = torch.arange(rows, device=x.device) if d[1] is None or native is None else d[1]
-    reverse.scatter_(0, order, idx)
-    if native is not None:
-        out = native.combine(y, reverse, weights)
-    else:
-        out = fused_ops.fused_unpad_weighted_combine(
-            y, d[1], tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
-        )
-    if profiler is not None:
-        profiler.end("combine", t0, x.device)
+    with _stage(profiler, "combine", x.device):
+        reverse = torch.empty_like(order)
+        idx = torch.arange(rows, device=x.device) if d[1] is None or native is None else d[1]
+        reverse.scatter_(0, order, idx)
+        if native is not None:
+            out = native.combine(y, reverse, weights)
+        else:
+            out = fused_ops.fused_unpad_weighted_combine(
+                y, d[1], tok, weights.flatten().index_select(0, order), len(x), order_inv=reverse
+            )
     return out
 
 
@@ -151,6 +151,9 @@ class MusaMp31Backend(MusaBackend):
         super().__init__(**kwargs)
         self.fused_moe = fused_moe
         self.native = native
+
+    def alignment(self, kind: str, *, a8: bool = True) -> int:
+        return ALIGN.get(kind, 1) if self.prefer_mate and a8 else 1
 
     def try_fused(self, x, counts, order, weights, bank, rotation, *, profiler=None):
         if not (

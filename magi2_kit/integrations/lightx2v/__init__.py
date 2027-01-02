@@ -245,28 +245,26 @@ def run(args):
         if extra or args.output != "magi2.mp4" or args.task != "t2av":
             raise ValueError("put task, output and request options in --requests-json")
         jobs = read_requests(args.requests_json, cfg["taylor_skip_steps"])
-    if args.router_stats_out:
-        if not musa or profile["policy"] == "full-fp8-channel":
-            raise ValueError("--router-stats-out requires a kit routed MUSA checkpoint")
-        reserved = (
-            [Path(job["save_result_path"]) for job in jobs] + [args.requests_json.resolve()]
-            if jobs
-            else [Path(args.output).resolve()]
-        )
-        if args.router_stats_out.resolve() in reserved:
-            raise ValueError("router statistics must have a separate output file")
-    if args.profile_moe:
-        if profile["policy"] == "full-fp8-channel":
-            raise ValueError("--profile-moe requires a kit routed checkpoint")
+    if args.router_stats_out or args.profile_moe:
         reserved = (
             [Path(job["save_result_path"]) for job in jobs] + [args.requests_json.resolve()]
             if jobs
             else [Path(args.output).resolve()]
         )
         if args.router_stats_out:
+            if not musa or profile["policy"] == "full-fp8-channel":
+                raise ValueError("--router-stats-out requires a kit routed MUSA checkpoint")
+            if args.router_stats_out.resolve() in reserved:
+                raise ValueError("router statistics must have a separate output file")
             reserved.append(args.router_stats_out.resolve())
-        if args.profile_moe.resolve() in reserved:
-            raise ValueError("MoE profile must have a separate output file")
+        if args.profile_moe:
+            if not musa or profile["policy"] in ("full-fp8-channel", "experts-fp8-channel"):
+                raise ValueError(
+                    "--profile-moe requires a kit-managed MUSA routed checkpoint "
+                    "(not full-fp8-channel or experts-fp8-channel)"
+                )
+            if args.profile_moe.resolve() in reserved:
+                raise ValueError("MoE profile must have a separate output file")
     if args.dry_run:
         print(
             json.dumps(

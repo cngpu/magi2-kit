@@ -102,7 +102,7 @@ def run_worker(profile, cfg, infer):
         if stats is not None:
             stats.save(profile["stats_dir"], int(os.environ["RANK"]), recipe["heads"])
         if profiler is not None:
-            profiler.save_rank(profile["profile_moe_dir"], int(os.environ.get("RANK", "0")))
+            profiler.save_rank(profile["profile_moe_dir"], int(os.environ["RANK"]))
         return result
 
 
