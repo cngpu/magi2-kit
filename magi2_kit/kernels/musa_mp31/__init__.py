@@ -207,7 +207,8 @@ class NativeOps:
             if len(pad_to_valid) != rows:
                 raise ValueError("pad_to_valid length must equal padded rows")
             if validate_indices:
-                _validate_range(pad_to_valid, -1, n_valid, "pad_to_valid")
+                p2v_hi = len(tok) if tok is not None else len(q_x)
+                _validate_range(pad_to_valid, -1, p2v_hi, "pad_to_valid")
                 _validate_range(tok, 0, len(q_x), "tok")
         else:
             if n_valid > rows:
@@ -280,8 +281,10 @@ class NativeOps:
         _check_index_1d(pad_to_valid, "pad_to_valid", x.device)
         if dst is not None and len(tok) != len(dst):
             raise ValueError("tok and dst must have the same length")
-        if dst is None and len(tok) > rows:
+        if len(tok) > rows:
             raise ValueError("gather requires len(tok) <= rows")
+        if pad_to_valid is not None and len(pad_to_valid) != rows:
+            raise ValueError("pad_to_valid length must equal padded rows")
         x = _align16(x)
         # With fused gather-to-padded available, quantize each unique token row once
         # whenever padding is requested and gather directly into padded slots in a
@@ -317,12 +320,22 @@ class NativeOps:
             _validate_range(tok, 0, len(x), "tok")
             _validate_range(dst, 0, rows, "dst")
             if pad_to_valid is not None:
-                if len(pad_to_valid) != rows:
-                    raise ValueError("pad_to_valid length must equal padded rows")
                 _validate_range(pad_to_valid, -1, len(tok), "pad_to_valid")
         tok_c = tok.long().contiguous()
         dst_c = None if dst is None else dst.long().contiguous()
-        # Direct or legacy 3-symbol path.
+        # Direct or legacy 3-symbol path: legacy 3-symbol .so lacked non-mult-4 CTA sync
+        # and unpadded H256 dispatch, so delegate cleanly to fused_ops when hit on a legacy lib.
+        if not self.has_gather_to_padded:
+            pre = bool(rot and dst_c is not None)
+            n_launch = len(x) if pre else len(tok_c)
+            if (n_launch % 4 != 0) or (not pre and dst_c is None and rot == 256):
+                from ...backends.musa_mp31 import fused_ops
+
+                out_buf = _buffers(x, rows, 512, block, out=out) if out is not None else None
+                q_u, s_u = fused_ops._project(x, rot=rot, block=block)
+                return fused_ops.gather_to_padded_fp8(
+                    q_u, s_u, tok_c, dst_c, rows, pad_to_valid=pad_to_valid, out=out_buf
+                )
         pre = bool(rot and dst_c is not None)
         src = torch.arange(len(x), device=x.device, dtype=torch.int64) if pre else tok_c
         pad = src if pre else dst_c

@@ -1238,6 +1238,28 @@ def test_b4_legacy_three_symbol_lib_fallbacks_and_gather_non_mult4_h256(monkeypa
     assert torch.equal(g5_q.view(torch.uint8), ref5_q.view(torch.uint8))
     assert torch.equal(g5_s, ref5_s)
 
+    # 4) Regression checks: alignment==1 counts, m_pad==0 gather_to_padded, pad_to_valid tok=None bound, gather len checks
+    with pytest.raises(ValueError):
+        build_padded_layout(torch.tensor([-1, 2], dtype=torch.int32), 1, "fp8_block128")
+    with pytest.raises(ValueError):
+        build_padded_layout(torch.tensor([2], dtype=torch.int32), 1, "fp8_block128")
+    with pytest.raises(ValueError):
+        fused_ops.gather_to_padded_fp8(q_x, s_x, tok, None, 0)
+    with pytest.raises(ValueError):
+        fused_ops.gather_to_padded_fp8(q_x, s_x, tok, None, 0, pad_to_valid=torch.tensor([0], dtype=torch.int32))
+    with pytest.raises(ValueError, match="pad_to_valid"):
+        ops_full.gather_to_padded(
+            q_x[:2], s_x[:2], None, torch.tensor([0, 1, 2, 3], dtype=torch.int64), 4,
+            pad_to_valid=torch.tensor([0, 2, -1, -1], dtype=torch.int32),
+        )
+    with pytest.raises(ValueError):
+        ops_full.gather(x_src, tok5, torch.arange(5, dtype=torch.int64), 4, 0, False, validate_indices=False)
+    with pytest.raises(ValueError):
+        ops_full.gather(
+            x_src, tok, torch.tensor([0, 1], dtype=torch.int64), 4, 0, False,
+            pad_to_valid=torch.tensor([0, 1], dtype=torch.int32), validate_indices=False,
+        )
+
 
 def test_b5_expert_stream_async_event_h2d_timing_no_sync_in_acquire():
     events_log: list[str] = []

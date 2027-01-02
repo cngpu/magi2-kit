@@ -221,6 +221,15 @@ def build_padded_layout(
         raise ValueError("rows must be non-negative")
     alignment = ALIGN[kind]
     if alignment == 1:
+        c64 = counts.to(torch.int64)
+        bad = (c64 < 0) | (c64 > _INT32_MAX)
+        summary = torch.stack((c64.clamp(0, _INT32_MAX).sum(), bad.any().to(torch.int64)))
+        total_valid, has_error = (int(v) for v in summary.tolist())
+        if has_error or total_valid > _INT32_MAX or total_valid != rows:
+            raise ValueError(
+                f"invalid expert counts for unpadded layout "
+                f"(total_valid={total_valid}, rows={rows}, has_error={has_error})"
+            )
         return PaddedLayout(counts, None, None, rows)
     if native is not None and getattr(native, "has_layout", False):
         ids, dst_row, pad_to_valid, m_pad = native.build_layout(

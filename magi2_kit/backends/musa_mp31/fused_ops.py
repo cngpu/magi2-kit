@@ -164,12 +164,11 @@ def gather_to_padded_fp8(
     scale_cols = s_x.shape[1]
     out_q, out_s = _validate_out_buffers(q_u8, m_pad, dim, scale_cols, out)
 
-    if m_pad == 0:
-        return out_q.view(torch.float8_e4m3fn), out_s
-
     if pad_to_valid is not None:
         if len(pad_to_valid) != m_pad:
             raise ValueError("pad_to_valid length must equal m_pad")
+        if m_pad == 0:
+            return out_q.view(torch.float8_e4m3fn), out_s
         p2v = pad_to_valid.long()
         valid_mask = p2v >= 0
         dst_long = valid_mask.nonzero(as_tuple=False).flatten()
@@ -185,6 +184,8 @@ def gather_to_padded_fp8(
         )
         if n_valid > m_pad:
             raise ValueError("gather_to_padded_fp8 requires n_valid <= m_pad")
+        if m_pad == 0:
+            return out_q.view(torch.float8_e4m3fn), out_s
         src_long = None if tok_idx is None else tok_idx.long()
         dst_long = (
             torch.arange(n_valid, device=q_u8.device, dtype=torch.int64)
