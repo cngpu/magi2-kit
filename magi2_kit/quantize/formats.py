@@ -64,6 +64,11 @@ def quantize_tensor(x, kind, *, mse_opt=False):
     return q, scale
 
 
+def quantize_fp8_channel(x):
+    """Per-output-channel FP8 E4M3FN quantization with FP32 multiplicative scales."""
+    return quantize_tensor(x, "fp8_channel")
+
+
 def _fp4_loss(magnitude, channel, exponent):
     scale = channel.unsqueeze(-1) * torch.exp2(exponent)
     norm = magnitude / scale.unsqueeze(-1)

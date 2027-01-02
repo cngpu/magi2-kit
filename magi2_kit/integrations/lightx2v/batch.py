@@ -6,7 +6,7 @@ import os
 from contextlib import ExitStack
 from pathlib import Path
 
-from .taylor import resolve
+from .taylor import DEFAULT_STEPS, resolve
 
 _FIELDS = {
     "taylor_skip_steps",
@@ -24,11 +24,12 @@ _FIELDS = {
     "aspect_ratio",
     "video_decoder",
     "infer_steps",
+    "steps",
     "generate_audio",
 }
 
 
-def read_requests(path, default=None):
+def read_requests(path, default=None, default_steps=None):
     default = [] if default is None else default
     jobs = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(jobs, list) or not jobs:
@@ -37,7 +38,7 @@ def read_requests(path, default=None):
     result = []
     for i, job in enumerate(jobs):
         try:
-            row = normalize(job, default)
+            row = normalize(job, default, default_steps=default_steps)
             output = row["save_result_path"]
             if output in outputs or output == str(Path(path).resolve()):
                 raise ValueError("duplicate or conflicting output")
@@ -48,12 +49,20 @@ def read_requests(path, default=None):
     return result
 
 
-def normalize(job, default):
+def normalize(job, default, default_steps=None):
     if not isinstance(job, dict):
         raise TypeError("expected an object")
     if unknown := job.keys() - _FIELDS:
         raise ValueError(f"unknown fields {sorted(unknown)}")
     job = job.copy()
+    if "steps" in job and "infer_steps" in job:
+        raise ValueError("choose steps or infer_steps")
+    if "steps" in job:
+        if type(job["steps"]) is not int:
+            raise ValueError("steps must be an integer")
+        job["infer_steps"] = job.pop("steps")
+    elif default_steps is not None and "infer_steps" not in job:
+        job["infer_steps"] = default_steps
     task = job.setdefault("task", "t2av")
     if task not in ("t2av", "i2av"):
         raise ValueError("task must be t2av or i2av")
@@ -65,7 +74,7 @@ def normalize(job, default):
     for key in ("seed", "infer_steps"):
         if key in job and type(job[key]) is not int:
             raise ValueError(f"{key} must be an integer")
-    if job.get("infer_steps", 16) < 1:
+    if job.get("infer_steps", DEFAULT_STEPS) < 1:
         raise ValueError("infer_steps must be positive")
     for key in ("generate_audio", "progressive_resolution"):
         if key in job and type(job[key]) is not bool:
@@ -78,9 +87,9 @@ def normalize(job, default):
     if job.get("progressive_resolution") and (
         job.get("resolution", "720p") != "720p"
         or job.get("fps", 25) != 25
-        or job.get("infer_steps", 16) != 16
+        or job.get("infer_steps", DEFAULT_STEPS) != DEFAULT_STEPS
     ):
-        raise ValueError("progressive_resolution requires 720p, 25 fps and 16 steps")
+        raise ValueError(f"progressive_resolution requires 720p, 25 fps and {DEFAULT_STEPS} steps")
     refs = job.get("reference_groups", [])
     if not isinstance(refs, str) and not (
         isinstance(refs, list) and all(isinstance(r, dict) for r in refs)
