@@ -1,20 +1,36 @@
 """MATE 0.2.7 mp_31 calls. Keep transport alignment separate from checkpoint layout."""
 
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 
-from ..base import padded_counts, quantize_activations_fp8
+from ..base import quantize_activations_fp8
 from ..musa import MusaBackend
 from . import fused_ops
 from .sparse_attn import SparseAttnConfig, SparseStepState, bsa_attention
 
 ALIGN = {"fp4_g32": 256, "int4_g128": 128, "fp8_block128": 1}
+_INT32_MAX = 0x7FFFFFFF
 _W13_BUDGET_BYTES = 2**30
 _MAX_WORKSPACE_ROWS = _W13_BUDGET_BYTES // (4096 * 2)  # 131,072 rows -> <= 1 GiB W13 BF16
 _MAX_QUANT_SLAB_BYTES = _MAX_WORKSPACE_ROWS * 2048  # 256 MiB (shared between lhs & hidden)
 _NULL_CTX = nullcontext()
+
+
+def _normalize_device(device) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cpu":
+        return torch.device("cpu")
+    if dev.index is None:
+        try:
+            mod = torch.get_device_module(dev)
+            if hasattr(mod, "current_device"):
+                return torch.device(dev.type, int(mod.current_device()))
+        except (AttributeError, RuntimeError):
+            pass
+    return dev
 
 
 def _stage(profiler, name: str, device=None):
@@ -64,16 +80,17 @@ class PaddedWorkspace:
         return total
 
     def prefix_buffers(self, num_experts: int, device):
+        norm_dev = _normalize_device(device)
         bufs = self._prefix.get(num_experts)
-        if bufs is not None and bufs[0].device == device:
+        if bufs is not None and bufs[0].device == norm_dev:
             self.hits += 1
             return bufs
         self.misses += 1
         bufs = (
-            torch.empty((num_experts,), dtype=torch.int32, device=device),
-            torch.empty((num_experts,), dtype=torch.int32, device=device),
-            torch.empty((num_experts,), dtype=torch.int32, device=device),
-            torch.empty((1,), dtype=torch.int32, device=device),
+            torch.empty((num_experts,), dtype=torch.int32, device=norm_dev),
+            torch.empty((num_experts,), dtype=torch.int32, device=norm_dev),
+            torch.empty((num_experts,), dtype=torch.int32, device=norm_dev),
+            torch.empty((3,), dtype=torch.int64, device=norm_dev),
         )
         # Keep only the active expert count cached so repeated shapes reuse buffers cleanly.
         self._prefix.clear()
@@ -81,43 +98,46 @@ class PaddedWorkspace:
         return bufs
 
     def layout_buffers(self, m_pad: int, rows: int, device, *, slot: int = 0):
+        norm_dev = _normalize_device(device)
         if m_pad == 0:
             return (
-                torch.empty((0,), dtype=torch.int32, device=device),
-                torch.empty((rows,), dtype=torch.int64, device=device),
-                torch.empty((0,), dtype=torch.int32, device=device),
+                torch.empty((0,), dtype=torch.int32, device=norm_dev),
+                torch.empty((rows,), dtype=torch.int64, device=norm_dev),
+                torch.empty((0,), dtype=torch.int32, device=norm_dev),
             )
         if m_pad > self.max_rows or rows > self.max_rows:
             self.misses += 1
             return (
-                torch.empty((m_pad,), dtype=torch.int32, device=device),
-                torch.empty((rows,), dtype=torch.int64, device=device),
-                torch.empty((m_pad,), dtype=torch.int32, device=device),
+                torch.empty((m_pad,), dtype=torch.int32, device=norm_dev),
+                torch.empty((rows,), dtype=torch.int64, device=norm_dev),
+                torch.empty((m_pad,), dtype=torch.int32, device=norm_dev),
             )
         entry = self._layout_slots.get(slot)
         if (
             entry is not None
-            and entry[0].device == device
+            and entry[0].device == norm_dev
             and len(entry[0]) >= m_pad
             and len(entry[1]) >= rows
         ):
             self.hits += 1
             return entry[0][:m_pad], entry[1][:rows], entry[2][:m_pad]
         self.misses += 1
-        cap_pad = min(self.max_rows, max(m_pad, len(entry[0]) if entry is not None else 0))
-        cap_rows = min(self.max_rows, max(rows, len(entry[1]) if entry is not None else 0))
-        ids_buf = torch.empty((cap_pad,), dtype=torch.int32, device=device)
-        dst_buf = torch.empty((cap_rows,), dtype=torch.int64, device=device)
-        p2v_buf = torch.empty((cap_pad,), dtype=torch.int32, device=device)
+        same_dev = entry is not None and entry[0].device == norm_dev
+        cap_pad = min(self.max_rows, max(m_pad, len(entry[0]) if same_dev else 0))
+        cap_rows = min(self.max_rows, max(rows, len(entry[1]) if same_dev else 0))
+        ids_buf = torch.empty((cap_pad,), dtype=torch.int32, device=norm_dev)
+        dst_buf = torch.empty((cap_rows,), dtype=torch.int64, device=norm_dev)
+        p2v_buf = torch.empty((cap_pad,), dtype=torch.int32, device=norm_dev)
         self._layout_slots[slot] = [ids_buf, dst_buf, p2v_buf]
         return ids_buf[:m_pad], dst_buf[:rows], p2v_buf[:m_pad]
 
     def quant_buffers(self, rows: int, width: int, scale_cols: int, device):
         """Return reusable contiguous (q_u8[rows, width], s_f32[rows, scale_cols]) buffers."""
+        norm_dev = _normalize_device(device)
         if rows == 0:
             return (
-                torch.empty((0, width), dtype=torch.uint8, device=device),
-                torch.empty((0, scale_cols), dtype=torch.float32, device=device),
+                torch.empty((0, width), dtype=torch.uint8, device=norm_dev),
+                torch.empty((0, scale_cols), dtype=torch.float32, device=norm_dev),
             )
         q_bytes = rows * width
         s_elems = rows * scale_cols
@@ -126,15 +146,15 @@ class PaddedWorkspace:
         if rows > self.max_rows or q_bytes > max_q_bytes or s_elems > max_s_elems:
             self.misses += 1
             return (
-                torch.empty((rows, width), dtype=torch.uint8, device=device),
-                torch.empty((rows, scale_cols), dtype=torch.float32, device=device),
+                torch.empty((rows, width), dtype=torch.uint8, device=norm_dev),
+                torch.empty((rows, scale_cols), dtype=torch.float32, device=norm_dev),
             )
         reused = True
-        if self._q_slab is None or self._q_slab.device != device or self._q_slab.numel() < q_bytes:
-            self._q_slab = torch.empty((q_bytes,), dtype=torch.uint8, device=device)
+        if self._q_slab is None or self._q_slab.device != norm_dev or self._q_slab.numel() < q_bytes:
+            self._q_slab = torch.empty((q_bytes,), dtype=torch.uint8, device=norm_dev)
             reused = False
-        if self._s_slab is None or self._s_slab.device != device or self._s_slab.numel() < s_elems:
-            self._s_slab = torch.empty((s_elems,), dtype=torch.float32, device=device)
+        if self._s_slab is None or self._s_slab.device != norm_dev or self._s_slab.numel() < s_elems:
+            self._s_slab = torch.empty((s_elems,), dtype=torch.float32, device=norm_dev)
             reused = False
         if reused:
             self.hits += 1
@@ -149,11 +169,11 @@ class PaddedWorkspace:
         self._s_slab = None
 
 
-_WORKSPACES: dict[str, PaddedWorkspace] = {}
+_WORKSPACES: dict[tuple[int, torch.device], PaddedWorkspace] = {}
 
 
 def get_padded_workspace(device) -> PaddedWorkspace:
-    key = str(torch.device(device))
+    key = (os.getpid(), _normalize_device(device))
     ws = _WORKSPACES.get(key)
     if ws is None:
         ws = PaddedWorkspace()
@@ -161,11 +181,23 @@ def get_padded_workspace(device) -> PaddedWorkspace:
     return ws
 
 
-def clear_padded_workspaces() -> bool:
-    freed = any(ws.alloc_bytes > 0 for ws in _WORKSPACES.values())
-    for ws in _WORKSPACES.values():
+def clear_padded_workspaces(device=None) -> bool:
+    pid = os.getpid()
+    if device is not None:
+        key = (pid, _normalize_device(device))
+        ws = _WORKSPACES.pop(key, None)
+        if ws is None:
+            return False
+        freed = ws.alloc_bytes > 0
         ws.release()
-    _WORKSPACES.clear()
+        return freed
+    keys = [key for key in _WORKSPACES if key[0] == pid]
+    freed = False
+    for key in keys:
+        ws = _WORKSPACES.pop(key)
+        if ws.alloc_bytes > 0:
+            freed = True
+        ws.release()
     return freed
 
 
@@ -183,6 +215,10 @@ def build_padded_layout(
     Uses the native MUSA prefix-scan + table-fill kernels when available and a
     vectorized zero-loop PyTorch implementation otherwise.
     """
+    if counts.ndim != 1 or counts.is_floating_point() or counts.dtype == torch.bool:
+        raise ValueError("counts must be a 1D integer tensor")
+    if rows < 0:
+        raise ValueError("rows must be non-negative")
     alignment = ALIGN[kind]
     if alignment == 1:
         return PaddedLayout(counts, None, None, rows)
@@ -191,23 +227,35 @@ def build_padded_layout(
             counts, rows, alignment, workspace=workspace, slot=slot
         )
         return PaddedLayout(ids, dst_row, pad_to_valid, m_pad)
-    padded = padded_counts(counts, alignment)
-    m_pad = int(padded.sum().item())
+    c64 = counts.to(torch.int64)
+    out_of_range = (c64 < 0) | (c64 > _INT32_MAX)
+    c_safe = c64.clamp(0, _INT32_MAX)
+    padded64 = ((c_safe + alignment - 1) // alignment) * alignment
+    bad = out_of_range | (padded64 > _INT32_MAX)
+    summary = torch.stack((padded64.sum(), c_safe.sum(), bad.any().to(torch.int64)))
+    m_pad, total_valid, has_error = (int(v) for v in summary.tolist())
+    if has_error or m_pad < 0 or m_pad > _INT32_MAX or total_valid != rows:
+        raise ValueError(
+            f"invalid expert counts for padded layout "
+            f"(total_valid={total_valid}, rows={rows}, m_pad={m_pad}, has_error={has_error})"
+        )
     if m_pad == 0:
         empty_ids = counts.new_empty((0,), dtype=torch.int32)
         empty_dst = counts.new_empty((rows,), dtype=torch.int64)
         empty_p2v = counts.new_empty((0,), dtype=torch.int32)
         return PaddedLayout(empty_ids, empty_dst, empty_p2v, 0)
-    e = torch.arange(len(counts), device=counts.device, dtype=torch.int32)
-    gap = padded - counts
-    before = gap.cumsum(0) - gap
+    counts_i32 = c_safe.to(torch.int32)
+    padded = padded64.to(torch.int32)
+    e = torch.arange(len(counts_i32), device=counts.device, dtype=torch.int32)
+    gap = padded - counts_i32
+    before = gap.cumsum(0, dtype=torch.int64) - gap.to(torch.int64)
     if workspace is not None:
         ids, dst_row, pad_to_valid = workspace.layout_buffers(m_pad, rows, counts.device, slot=slot)
         ids.copy_(torch.repeat_interleave(e, padded, output_size=m_pad))
         if rows:
             dst_row.copy_(
                 torch.arange(rows, device=counts.device, dtype=torch.int64)
-                + torch.repeat_interleave(before, counts, output_size=rows)
+                + torch.repeat_interleave(before, counts_i32, output_size=rows)
             )
         pad_to_valid.fill_(-1)
         if rows:
@@ -215,7 +263,7 @@ def build_padded_layout(
     else:
         ids = torch.repeat_interleave(e, padded, output_size=m_pad)
         dst_row = torch.arange(rows, device=counts.device, dtype=torch.int64) + torch.repeat_interleave(
-            before, counts, output_size=rows
+            before, counts_i32, output_size=rows
         )
         pad_to_valid = torch.full((m_pad,), -1, device=counts.device, dtype=torch.int32)
         if rows:
@@ -328,6 +376,7 @@ def fused_routed(
                 u_block,
                 pad_to_valid=u.pad_to_valid,
                 out=u_out,
+                validate_indices=False,
             )
         elif u_block:
             lhs = fused_ops.fused_gather_fp8_block128(x, tok)
@@ -357,9 +406,12 @@ def fused_routed(
                     same_layout=True,
                     rows=d.m_pad,
                     out=d_out,
+                    validate_indices=False,
                 )
             elif u is d and d_block:
-                hidden = native.swiglu(gu, True, 0, None, None, d.m_pad, out=d_out)
+                hidden = native.swiglu(
+                    gu, True, 0, None, None, d.m_pad, out=d_out, validate_indices=False
+                )
             elif not d_block and u.dst_row is None:
                 hidden = native.swiglu_valid(
                     gu,
@@ -369,6 +421,7 @@ def fused_routed(
                     same_layout=False,
                     rows=d.m_pad,
                     out=d_out,
+                    validate_indices=False,
                 )
             else:
                 hidden = native.swiglu_valid(
@@ -379,6 +432,7 @@ def fused_routed(
                     dst=d.dst_row,
                     rows=d.m_pad,
                     out=d_out,
+                    validate_indices=False,
                 )
         elif d_block:
             hidden = fused_ops.fused_swiglu7_fp8_block128(

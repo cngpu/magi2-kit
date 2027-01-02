@@ -188,7 +188,7 @@ class DecodeGuard:
         if available < self.headroom:
             from ...backends.musa_mp31 import clear_padded_workspaces
 
-            freed_ws = clear_padded_workspaces()
+            freed_ws = clear_padded_workspaces(runner.device)
             if self.stream is not None:
                 self.stream.release_slots()
             if freed_ws or self.stream is not None:

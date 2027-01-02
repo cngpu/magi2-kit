@@ -400,36 +400,78 @@ __global__ void fused_swiglu7_fwht_fp8_h2048_scatter_kernel(
 // ============================================================================
 // Kernel 6: GPU-Side Padded Layout Builder (prefix scan + table fill in 2 launches)
 // ============================================================================
+__device__ __forceinline__ int64_t shfl_up_i64(int64_t val, int delta) {
+    uint64_t u = (uint64_t)val;
+    uint32_t lo = (uint32_t)(u & 0xffffffffull);
+    uint32_t hi = (uint32_t)(u >> 32);
+    lo = __shfl_up_sync(0xffffffffu, lo, delta);
+    hi = __shfl_up_sync(0xffffffffu, hi, delta);
+    return (int64_t)(((uint64_t)hi << 32) | (uint64_t)lo);
+}
+
 __global__ void layout_prefix_scan_kernel(
     const int32_t* __restrict__ counts,
     int32_t* __restrict__ padded_counts_out,
     int32_t* __restrict__ padded_offsets,
     int32_t* __restrict__ valid_offsets,
-    int32_t* __restrict__ total_padded,
+    int64_t* __restrict__ summary,
     int32_t num_experts,
     int32_t alignment
 ) {
-    __shared__ int32_t warp_pad_sum[8];
-    __shared__ int32_t warp_val_sum[8];
+    constexpr int64_t kMaxInt32 = 2147483647LL;
+    __shared__ int64_t warp_pad_sum[8];
+    __shared__ int64_t warp_val_sum[8];
+    __shared__ int32_t warp_err[8];
 
     int tid = threadIdx.x;       // 0..255
     int warp_id = tid >> 5;      // 0..7
     int lane = tid & 31;         // 0..31
 
-    int32_t running_pad = 0;
-    int32_t running_val = 0;
+    if (tid < 8) {
+        warp_err[tid] = 0;
+    }
+    __syncthreads();
+
+    int64_t running_pad = 0;
+    int64_t running_val = 0;
 
     for (int32_t base = 0; base < num_experts; base += 256) {
         int32_t idx = base + tid;
-        int32_t c = (idx < num_experts) ? counts[idx] : 0;
-        int32_t p = (c > 0) ? (((c + alignment - 1) / alignment) * alignment) : 0;
+        int64_t c64 = 0;
+        int64_t p64 = 0;
+        int32_t local_err = 0;
 
-        int32_t inc_p = p;
-        int32_t inc_c = c;
+        if (idx < num_experts) {
+            int32_t c = counts[idx];
+            if (c < 0 || alignment <= 0) {
+                local_err = 1;
+            } else {
+                c64 = (int64_t)c;
+                if (c64 > 0) {
+                    int64_t a64 = (int64_t)alignment;
+                    p64 = ((c64 + a64 - 1) / a64) * a64;
+                    if (p64 > kMaxInt32) {
+                        local_err = 1;
+                        p64 = 0;
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int mask = 16; mask >= 1; mask >>= 1) {
+            local_err |= __shfl_xor_sync(0xffffffffu, local_err, mask);
+        }
+        if (lane == 0 && local_err) {
+            warp_err[warp_id] = 1;
+        }
+
+        int64_t inc_p = p64;
+        int64_t inc_c = c64;
         #pragma unroll
         for (int delta = 1; delta < 32; delta <<= 1) {
-            int32_t up_p = __shfl_up_sync(0xffffffffu, inc_p, delta);
-            int32_t up_c = __shfl_up_sync(0xffffffffu, inc_c, delta);
+            int64_t up_p = shfl_up_i64(inc_p, delta);
+            int64_t up_c = shfl_up_i64(inc_c, delta);
             if (lane >= delta) {
                 inc_p += up_p;
                 inc_c += up_c;
@@ -442,12 +484,12 @@ __global__ void layout_prefix_scan_kernel(
         __syncthreads();
 
         if (warp_id == 0) {
-            int32_t wp = (lane < 8) ? warp_pad_sum[lane] : 0;
-            int32_t wc = (lane < 8) ? warp_val_sum[lane] : 0;
+            int64_t wp = (lane < 8) ? warp_pad_sum[lane] : 0;
+            int64_t wc = (lane < 8) ? warp_val_sum[lane] : 0;
             #pragma unroll
             for (int delta = 1; delta < 8; delta <<= 1) {
-                int32_t up_p = __shfl_up_sync(0xffffffffu, wp, delta);
-                int32_t up_c = __shfl_up_sync(0xffffffffu, wc, delta);
+                int64_t up_p = shfl_up_i64(wp, delta);
+                int64_t up_c = shfl_up_i64(wc, delta);
                 if (lane >= delta) {
                     wp += up_p;
                     wc += up_c;
@@ -460,13 +502,15 @@ __global__ void layout_prefix_scan_kernel(
         }
         __syncthreads();
 
-        int32_t warp_pad_prefix = (warp_id > 0) ? warp_pad_sum[warp_id - 1] : 0;
-        int32_t warp_val_prefix = (warp_id > 0) ? warp_val_sum[warp_id - 1] : 0;
+        int64_t warp_pad_prefix = (warp_id > 0) ? warp_pad_sum[warp_id - 1] : 0;
+        int64_t warp_val_prefix = (warp_id > 0) ? warp_val_sum[warp_id - 1] : 0;
 
         if (idx < num_experts) {
-            padded_counts_out[idx] = p;
-            padded_offsets[idx] = running_pad + warp_pad_prefix + (inc_p - p);
-            valid_offsets[idx] = running_val + warp_val_prefix + (inc_c - c);
+            int64_t pad_off = running_pad + warp_pad_prefix + (inc_p - p64);
+            int64_t val_off = running_val + warp_val_prefix + (inc_c - c64);
+            padded_counts_out[idx] = (int32_t)p64;
+            padded_offsets[idx] = (pad_off <= kMaxInt32) ? (int32_t)pad_off : 0;
+            valid_offsets[idx] = (val_off <= kMaxInt32) ? (int32_t)val_off : 0;
         }
 
         running_pad += warp_pad_sum[7];
@@ -475,7 +519,17 @@ __global__ void layout_prefix_scan_kernel(
     }
 
     if (tid == 0) {
-        total_padded[0] = running_pad;
+        int32_t any_err = (alignment <= 0 || num_experts < 0) ? 1 : 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            any_err |= warp_err[w];
+        }
+        if (running_pad > kMaxInt32 || running_val > kMaxInt32) {
+            any_err = 1;
+        }
+        summary[0] = running_pad;
+        summary[1] = running_val;
+        summary[2] = (int64_t)any_err;
     }
 }
 
@@ -676,7 +730,7 @@ int launch_swiglu7_fp8_h2048_valid(
 
 int launch_layout_prefix_scan(
     const void* counts,
-    void* padded_counts_out, void* padded_offsets, void* valid_offsets, void* total_padded,
+    void* padded_counts_out, void* padded_offsets, void* valid_offsets, void* summary,
     int64_t num_experts, int alignment, void* stream_ptr
 ) {
     musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
@@ -687,7 +741,7 @@ int launch_layout_prefix_scan(
         reinterpret_cast<int32_t*>(padded_counts_out),
         reinterpret_cast<int32_t*>(padded_offsets),
         reinterpret_cast<int32_t*>(valid_offsets),
-        reinterpret_cast<int32_t*>(total_padded),
+        reinterpret_cast<int64_t*>(summary),
         (int32_t)num_experts,
         (int32_t)alignment
     );

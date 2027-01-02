@@ -194,19 +194,37 @@ class _FullNativeMockLib:
         return 0
 
     def launch_layout_prefix_scan(
-        self, counts, p_counts, p_off, v_off, total_pad, num_experts, alignment, stream
+        self, counts, p_counts, p_off, v_off, summary, num_experts, alignment, stream
     ):
         self._bump("layout_prefix_scan")
         assert stream == 777
+        max_i32 = 0x7FFFFFFF
         c = _view(counts, torch.int32, num_experts) if num_experts else torch.empty(0, dtype=torch.int32)
-        pc = ((c + alignment - 1) // alignment) * alignment
-        po = pc.cumsum(0, dtype=torch.int32) - pc
-        vo = c.cumsum(0, dtype=torch.int32) - c
+        c64 = c.to(torch.int64)
+        bad = (c64 < 0) | (alignment <= 0)
+        c_safe = c64.clamp_min(0)
+        if alignment > 0:
+            pc64 = torch.where(c_safe > 0, ((c_safe + alignment - 1) // alignment) * alignment, 0)
+        else:
+            pc64 = torch.zeros_like(c_safe)
+        bad = bad | (pc64 > max_i32)
+        pc_safe = torch.where(pc64 <= max_i32, pc64, 0)
+        po64 = pc_safe.cumsum(0, dtype=torch.int64) - pc_safe
+        vo64 = c_safe.cumsum(0, dtype=torch.int64) - c_safe
+        total_pad = int(pc_safe.sum().item()) if num_experts else 0
+        total_val = int(c_safe.sum().item()) if num_experts else 0
+        has_err = int(
+            bool(bad.any().item()) or alignment <= 0 or total_pad > max_i32 or total_val > max_i32
+        )
         if num_experts:
-            _view(p_counts, torch.int32, num_experts).copy_(pc)
-            _view(p_off, torch.int32, num_experts).copy_(po)
-            _view(v_off, torch.int32, num_experts).copy_(vo)
-        _view(total_pad, torch.int32, 1).fill_(int(pc.sum().item()) if num_experts else 0)
+            _view(p_counts, torch.int32, num_experts).copy_(pc_safe.to(torch.int32))
+            _view(p_off, torch.int32, num_experts).copy_(
+                torch.where(po64 <= max_i32, po64, 0).to(torch.int32)
+            )
+            _view(v_off, torch.int32, num_experts).copy_(
+                torch.where(vo64 <= max_i32, vo64, 0).to(torch.int32)
+            )
+        _view(summary, torch.int64, 3).copy_(torch.tensor([total_pad, total_val, has_err], dtype=torch.int64))
         return 0
 
     def launch_layout_fill_tables(
@@ -534,12 +552,15 @@ def test_build_padded_layout_native_vs_torch_exact_including_multi_chunk_scan(
     ops = jit.NativeOps(lib)
 
     py_lay = build_padded_layout(counts, rows, kind, workspace=ws)
+    py_ids = py_lay.ids.clone()
+    py_dst = py_lay.dst_row.clone()
+    py_p2v = py_lay.pad_to_valid.clone()
     nat_lay = build_padded_layout(counts, rows, kind, native=ops, workspace=ws)
 
     assert py_lay.m_pad == nat_lay.m_pad == ref_mpad
-    assert torch.equal(py_lay.ids, ref_ids) and torch.equal(nat_lay.ids, ref_ids)
-    assert torch.equal(py_lay.dst_row, ref_dst) and torch.equal(nat_lay.dst_row, ref_dst)
-    assert torch.equal(py_lay.pad_to_valid, nat_lay.pad_to_valid)
+    assert torch.equal(py_ids, ref_ids) and torch.equal(nat_lay.ids, ref_ids)
+    assert torch.equal(py_dst, ref_dst) and torch.equal(nat_lay.dst_row, ref_dst)
+    assert torch.equal(py_p2v, nat_lay.pad_to_valid)
     # Verify inverse property: pad_to_valid[dst_row[v]] == v and padding entries are -1
     assert torch.equal(nat_lay.pad_to_valid[nat_lay.dst_row], torch.arange(rows, dtype=torch.int32))
     assert (nat_lay.pad_to_valid < 0).sum().item() == ref_mpad - rows
@@ -948,3 +969,444 @@ def test_cli_and_moe_profiler_imports_remain_torch_free():
     )
     res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #4 Review Regression Tests (B1-B5 + Workspace Normalization)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "counts,rows",
+    [
+        (torch.tensor([2], dtype=torch.int32), 1),
+        (torch.tensor([1], dtype=torch.int32), 2),
+        (torch.tensor([-1, 2], dtype=torch.int32), 1),
+        (torch.tensor([4294967297], dtype=torch.int64), 1),
+        (torch.tensor([0x7FFFFFFF], dtype=torch.int32), 0x7FFFFFFF),
+        (torch.tensor([1 << 30, 1 << 30], dtype=torch.int32), 1 << 31),
+    ],
+)
+def test_b1_build_layout_rejects_invalid_counts_and_overflow(counts, rows, monkeypatch):
+    lib = _FullNativeMockLib()
+    monkeypatch.setattr(jit, "_stream", lambda t: 777)
+    ops = jit.NativeOps(lib)
+
+    # Native path must reject BEFORE launching table fill!
+    with pytest.raises(ValueError):
+        ops.build_layout(counts, rows, 256)
+    assert lib.calls.get("layout_fill_tables", 0) == 0
+
+    with pytest.raises(ValueError):
+        build_padded_layout(counts, rows, "fp4_g32", native=ops)
+    assert lib.calls.get("layout_fill_tables", 0) == 0
+
+    # PyTorch fallback path must also reject every counterexample!
+    with pytest.raises(ValueError):
+        build_padded_layout(counts, rows, "fp4_g32", native=None)
+
+
+def test_b2_gather_and_swiglu_capacity_device_and_index_bounds(monkeypatch):
+    lib = _FullNativeMockLib()
+    monkeypatch.setattr(jit, "_stream", lambda t: 777)
+    ops = jit.NativeOps(lib)
+
+    q2 = torch.zeros((2, 512), dtype=torch.float8_e4m3fn)
+    s2 = torch.ones((2, 1), dtype=torch.float32)
+    gu2 = torch.zeros((2, 4096), dtype=torch.bfloat16)
+
+    # Astra counterexample 1: scatter gather_to_padded with 2 rows into rows=1
+    with pytest.raises(ValueError, match="n_valid <= rows"):
+        ops.gather_to_padded(q2, s2, None, None, 1)
+
+    # Astra counterexample 2: scatter swiglu_valid with 2-row gu into rows=1
+    with pytest.raises(ValueError, match="n_valid <= m_out"):
+        ops.swiglu_valid(gu2, False, 0, rows=1)
+
+    # Astra counterexample 3: same_layout=True with 2-row gu and 3-elem pad_to_src
+    with pytest.raises(ValueError, match="same_layout"):
+        ops.swiglu_valid(
+            gu2, False, 0, pad_to_src=torch.tensor([0, 1, -1], dtype=torch.int32), same_layout=True
+        )
+
+    # Mismatched src/dst and tok/dst lengths
+    with pytest.raises(ValueError, match="same length"):
+        ops.gather_to_padded(
+            q2, s2, torch.tensor([0, 1]), torch.tensor([0]), 4
+        )
+    with pytest.raises(ValueError, match="same length"):
+        ops.swiglu_valid(
+            gu2, False, 0, src=torch.tensor([0, 1]), dst=torch.tensor([0]), rows=4
+        )
+
+    # Cross-device mismatch (cpu vs meta)
+    meta_s2 = torch.empty((2, 1), dtype=torch.float32, device="meta")
+    meta_idx = torch.empty((2,), dtype=torch.int64, device="meta")
+    meta_p2s = torch.empty((2,), dtype=torch.int32, device="meta")
+    meta_out = (
+        torch.empty((2, 512), dtype=torch.uint8, device="meta"),
+        torch.empty((2, 1), dtype=torch.float32, device="meta"),
+    )
+    with pytest.raises(ValueError, match="device"):
+        ops.gather_to_padded(q2, meta_s2, None, None, 2)
+    with pytest.raises(ValueError, match="device"):
+        ops.gather_to_padded(q2, s2, meta_idx, None, 2)
+    with pytest.raises(ValueError, match="device"):
+        ops.gather_to_padded(q2, s2, None, meta_idx, 2)
+    with pytest.raises(ValueError, match="device"):
+        ops.gather_to_padded(q2, s2, None, None, 2, pad_to_valid=meta_p2s)
+    with pytest.raises(ValueError, match="invalid preallocated"):
+        ops.gather_to_padded(q2, s2, None, None, 2, out=meta_out)
+    with pytest.raises(ValueError, match="device"):
+        ops.swiglu_valid(gu2, False, 0, pad_to_src=meta_p2s)
+    with pytest.raises(ValueError, match="device"):
+        ops.swiglu_valid(gu2, False, 0, src=meta_idx)
+    with pytest.raises(ValueError, match="device"):
+        ops.swiglu_valid(gu2, False, 0, dst=meta_idx)
+
+    # Out-of-range indices rejected when validate_indices=True (default)
+    with pytest.raises(ValueError, match="out of range"):
+        ops.gather_to_padded(q2, s2, torch.tensor([0, 2]), torch.tensor([0, 1]), 2)
+    with pytest.raises(ValueError, match="out of range"):
+        ops.gather_to_padded(q2, s2, torch.tensor([-1, 0]), torch.tensor([0, 1]), 2)
+    with pytest.raises(ValueError, match="out of range"):
+        ops.gather_to_padded(q2, s2, torch.tensor([0, 1]), torch.tensor([0, 2]), 2)
+    with pytest.raises(ValueError, match="out of range"):
+        ops.gather_to_padded(
+            q2, s2, torch.tensor([0, 1]), None, 3, pad_to_valid=torch.tensor([0, -2, 1], dtype=torch.int32)
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        ops.gather_to_padded(
+            q2, s2, torch.tensor([0, 1]), None, 3, pad_to_valid=torch.tensor([0, 2, -1], dtype=torch.int32)
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        ops.swiglu_valid(
+            gu2, False, 0, pad_to_src=torch.tensor([0, -2, 1], dtype=torch.int32), same_layout=False
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        ops.swiglu_valid(
+            gu2, False, 0, pad_to_src=torch.tensor([0, 2, -1], dtype=torch.int32), same_layout=False
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        ops.swiglu_valid(gu2, False, 0, src=torch.tensor([0, 2]), dst=torch.tensor([0, 1]), rows=2)
+    with pytest.raises(ValueError, match="out of range"):
+        ops.swiglu_valid(gu2, False, 0, src=torch.tensor([0, 1]), dst=torch.tensor([0, 2]), rows=2)
+
+    # Valid call with validate_indices=False works cleanly
+    out_q, out_s = ops.swiglu_valid(
+        gu2,
+        False,
+        0,
+        pad_to_src=torch.tensor([0, -1, 1, -1], dtype=torch.int32),
+        same_layout=False,
+        rows=4,
+        validate_indices=False,
+    )
+    assert out_q.shape == (4, 2048) and out_s.shape == (4, 1)
+
+
+def test_b3_unified_preallocated_out_alignment_and_ownership(monkeypatch):
+    lib = _FullNativeMockLib()
+    monkeypatch.setattr(jit, "_stream", lambda t: 777)
+    ops = jit.NativeOps(lib)
+
+    # Unaligned buffer: byte offset +1 -> data_ptr() % 16 != 0
+    unaligned_2048 = torch.empty(4097, dtype=torch.uint8)[1:].view(2, 2048)
+    assert unaligned_2048.data_ptr() % 16 != 0
+    s2 = torch.empty((2, 1), dtype=torch.float32)
+
+    unaligned_512 = torch.empty(1025, dtype=torch.uint8)[1:].view(2, 512)
+    assert unaligned_512.data_ptr() % 16 != 0
+
+    gu2 = torch.randn((2, 4096), dtype=torch.bfloat16)
+    x2 = torch.randn((2, 512), dtype=torch.bfloat16)
+    q_in = torch.zeros((2, 512), dtype=torch.float8_e4m3fn)
+    s_in = torch.ones((2, 1), dtype=torch.float32)
+    tok = torch.tensor([0, 1], dtype=torch.int64)
+    dst = torch.tensor([0, 1], dtype=torch.int64)
+
+    # Must raise ValueError (NEVER silently clone & drop caller's buffer!)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ops.swiglu_valid(gu2, False, 0, out=(unaligned_2048, s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ops.swiglu_valid(gu2, False, 0, out=(unaligned_2048.view(torch.float8_e4m3fn), s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ops.swiglu(gu2, False, 0, None, None, 2, out=(unaligned_2048, s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ops.gather_to_padded(q_in, s_in, tok, dst, 2, out=(unaligned_512, s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        ops.gather(x2, tok, dst, 2, 0, False, out=(unaligned_512, s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        fused_ops.gather_to_padded_fp8(q_in, s_in, tok, dst, 2, out=(unaligned_512, s2))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        fused_ops.swiglu7_fwht_quant_valid_rows(gu2, dst, 2, out=(unaligned_2048, s2))
+
+    # Wrong dtype & non-contiguous rejected
+    with pytest.raises(ValueError, match="invalid preallocated"):
+        ops.swiglu_valid(gu2, False, 0, out=(torch.empty((2, 2048), dtype=torch.int8), s2))
+    with pytest.raises(ValueError, match="invalid preallocated"):
+        ops.swiglu_valid(
+            gu2, False, 0, out=(torch.empty((2048, 2), dtype=torch.uint8).t(), s2)
+        )
+
+    # Valid aligned preallocated out (both uint8 and float8_e4m3fn) is mutated IN-PLACE!
+    for q_dtype in (torch.uint8, torch.float8_e4m3fn):
+        out_q = torch.empty((2, 2048), dtype=q_dtype)
+        out_s = torch.empty((2, 1), dtype=torch.float32)
+        res_q, res_s = ops.swiglu_valid(gu2, False, 128, out=(out_q, out_s))
+        assert res_q.dtype == torch.float8_e4m3fn
+        assert res_q.data_ptr() == out_q.data_ptr()
+        assert res_s.data_ptr() == out_s.data_ptr()
+
+        gq = torch.empty((2, 512), dtype=q_dtype)
+        gs = torch.empty((2, 1), dtype=torch.float32)
+        rgq, rgs = ops.gather_to_padded(q_in, s_in, tok, dst, 2, out=(gq, gs))
+        assert rgq.dtype == torch.float8_e4m3fn
+        assert rgq.data_ptr() == gq.data_ptr()
+        assert rgs.data_ptr() == gs.data_ptr()
+
+
+def test_b4_legacy_three_symbol_lib_fallbacks_and_gather_non_mult4_h256(monkeypatch):
+    full_lib = _FullNativeMockLib()
+    # Legacy 3-symbol library exposing ONLY the original 3 launchers
+    legacy_lib = SimpleNamespace(
+        launch_gather_fp8_d512=full_lib.launch_gather_fp8_d512,
+        launch_swiglu7_fp8_h2048=full_lib.launch_swiglu7_fp8_h2048,
+        launch_unpad_weighted_combine_d512_k8=full_lib.launch_unpad_weighted_combine_d512_k8,
+    )
+    monkeypatch.setattr(jit, "_stream", lambda t: 777)
+    ops_legacy = jit.NativeOps(legacy_lib)
+    ops_full = jit.NativeOps(full_lib)
+    assert not ops_legacy.has_gather_to_padded
+    assert not ops_legacy.has_swiglu_valid
+    assert not ops_legacy.has_layout
+
+    gen = torch.Generator().manual_seed(777)
+
+    # 1) Asymmetric FP8 W13 -> FP4 W2: 2 valid gu rows mapped via pad_to_src=[0, -1, 1, -1]
+    gu_asym = (torch.randn((2, 4096), generator=gen) * 3.0).bfloat16()
+    p2s = torch.tensor([0, -1, 1, -1], dtype=torch.int32)
+    ref_q, ref_s = ops_full.swiglu_valid(gu_asym, False, 128, pad_to_src=p2s, same_layout=False, rows=4)
+
+    # Without out
+    leg_q, leg_s = ops_legacy.swiglu_valid(gu_asym, False, 128, pad_to_src=p2s, same_layout=False, rows=4)
+    assert torch.equal(leg_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(leg_s, ref_s)
+
+    # With preallocated out (mutated in-place!)
+    pre_q = torch.empty((4, 2048), dtype=torch.uint8)
+    pre_s = torch.empty((4, 1), dtype=torch.float32)
+    leg_oq, leg_os = ops_legacy.swiglu_valid(
+        gu_asym, False, 128, pad_to_src=p2s, same_layout=False, rows=4, out=(pre_q, pre_s)
+    )
+    assert leg_oq.data_ptr() == pre_q.data_ptr() and leg_os.data_ptr() == pre_s.data_ptr()
+    assert torch.equal(leg_oq.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(leg_os, ref_s)
+
+    # NaN-poisoned padding in same_layout=True must NOT leak in legacy fallback!
+    gu_sym = torch.full((4, 4096), float("nan"), dtype=torch.bfloat16)
+    gu_sym[0] = gu_asym[0]
+    gu_sym[2] = gu_asym[1]
+    sym_q, sym_s = ops_legacy.swiglu_valid(gu_sym, False, 128, pad_to_src=p2s, same_layout=True, rows=4)
+    assert torch.isfinite(sym_q.float()).all() and torch.isfinite(sym_s).all()
+    assert torch.equal(sym_q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(sym_s, ref_s)
+
+    # 2) Legacy gather_to_padded with pad_to_valid (with and without out)
+    x_src = torch.randn((3, 512), generator=gen).bfloat16()
+    q_x, s_x = quantize_activations_fp8(x_src.float(), block_k=None)
+    tok = torch.tensor([2, 0], dtype=torch.int64)
+    p2v = torch.tensor([0, -1, 1, -1], dtype=torch.int32)
+    ref_gq, ref_gs = ops_full.gather_to_padded(q_x, s_x, tok, None, 4, pad_to_valid=p2v)
+    leg_gq, leg_gs = ops_legacy.gather_to_padded(q_x, s_x, tok, None, 4, pad_to_valid=p2v)
+    assert torch.equal(leg_gq.view(torch.uint8), ref_gq.view(torch.uint8))
+    assert torch.equal(leg_gs, ref_gs)
+
+    pre_gq = torch.empty((4, 512), dtype=torch.uint8)
+    pre_gs = torch.empty((4, 1), dtype=torch.float32)
+    leg_ogq, leg_ogs = ops_legacy.gather_to_padded(
+        q_x, s_x, tok, None, 4, pad_to_valid=p2v, out=(pre_gq, pre_gs)
+    )
+    assert leg_ogq.data_ptr() == pre_gq.data_ptr() and leg_ogs.data_ptr() == pre_gs.data_ptr()
+    assert torch.equal(leg_ogq.view(torch.uint8), ref_gq.view(torch.uint8))
+    assert torch.equal(leg_ogs, ref_gs)
+
+    # 3) NativeOps.gather(..., dst=None, block=False) with non-mult-4 count & rot=256
+    tok5 = torch.tensor([0, 2, 1, 2, 0], dtype=torch.int64)
+    g5_q, g5_s = ops_legacy.gather(x_src, tok5, None, 5, 256, False)
+    ref5_q, ref5_s = quantize_activations_fp8(fwht(x_src.index_select(0, tok5).float(), 256))
+    assert torch.equal(g5_q.view(torch.uint8), ref5_q.view(torch.uint8))
+    assert torch.equal(g5_s, ref5_s)
+
+
+def test_b5_expert_stream_async_event_h2d_timing_no_sync_in_acquire():
+    events_log: list[str] = []
+    # Synthetic GPU wait durations per acquire() call in ms
+    wait_schedule = iter([1.25, 0.5, 2.75, 0.0])
+
+    class AsyncTimingEvent:
+        def __init__(self, *, enable_timing: bool = False):
+            self.enable_timing = enable_timing
+            self.recorded_on: str | None = None
+            self.synced = False
+            self._elapsed = 0.0
+
+        def record(self, stream):
+            self.recorded_on = stream.name
+            events_log.append(f"record:{stream.name}:timing={self.enable_timing}")
+
+        def synchronize(self):
+            self.synced = True
+            events_log.append("event.sync")
+
+        def query(self):
+            return False
+
+        def elapsed_time(self, end_ev):
+            assert self.enable_timing and end_ev.enable_timing
+            assert end_ev.synced
+            return end_ev._elapsed
+
+    class AsyncStream:
+        def __init__(self, name: str):
+            self.name = name
+            self._pending_start = None
+
+        def wait_event(self, ev):
+            events_log.append(f"wait:{self.name}")
+
+        def synchronize(self):
+            events_log.append(f"{self.name}.sync")
+
+    created_timing_events: list[AsyncTimingEvent] = []
+
+    def make_event(*, enable_timing: bool = False):
+        ev = AsyncTimingEvent(enable_timing=enable_timing)
+        if enable_timing:
+            created_timing_events.append(ev)
+            if len(created_timing_events) % 2 == 0:
+                ev._elapsed = next(wait_schedule)
+        return ev
+
+    profiler = MoeProfiler()
+    stream = ExpertStream("cpu", 0, profiler=profiler)
+    compute = AsyncStream("compute")
+    stream.runtime = SimpleNamespace(
+        stream=lambda st: nullcontext(),
+        Event=make_event,
+        current_stream=lambda _: compute,
+    )
+    stream.transfer = AsyncStream("h2d")
+    layers = [_small_fp4_layer(i) for i in range(2, 6)]
+    for layer in layers:
+        stream.register(layer)
+
+    for layer in layers:
+        stream.before_block(layer.index)
+        with stream.acquire(layer):
+            pass
+        stream.after_block(layer.index)
+
+    # CRITICAL (B5): ZERO synchronize() calls during forward pass / acquire()!
+    assert "compute.sync" not in events_log
+    assert "h2d.sync" not in events_log
+    assert "event.sync" not in events_log
+    assert stream.h2d_wait_ms == 0.0
+    assert len(stream._pending_wait_events) == 4
+    # Verify exact record(start) -> wait_event -> record(end) sequence on compute stream
+    first_start = events_log.index("record:compute:timing=True")
+    assert events_log[first_start : first_start + 3] == [
+        "record:compute:timing=True",
+        "wait:compute",
+        "record:compute:timing=True",
+    ]
+
+    # Calling profiler.summary() automatically flushes pending async events once!
+    summary1 = profiler.summary(rank=0)
+    assert summary1["stream_h2d_wait_ms"] == pytest.approx(1.25 + 0.5 + 2.75 + 0.0)
+    assert stream.h2d_wait_ms == pytest.approx(4.5)
+    assert len(stream._pending_wait_events) == 0
+
+    # Idempotent: calling summary() or flush_h2d_events() again does NOT double-count!
+    summary2 = profiler.summary(rank=0)
+    assert summary2["stream_h2d_wait_ms"] == pytest.approx(4.5)
+    assert stream.flush_h2d_events() == 0.0
+
+
+def test_workspace_normalization_pid_isolation_and_scoped_release(monkeypatch):
+    import os
+
+    clear_padded_workspaces()
+
+    # 1) String "cpu" vs torch.device("cpu") must hit cache (NOT 100% cache misses!)
+    ws_cpu = get_padded_workspace("cpu")
+    assert ws_cpu is get_padded_workspace(torch.device("cpu"))
+    q1, s1 = ws_cpu.quant_buffers(64, 512, 1, "cpu")
+    hits_before = ws_cpu.hits
+    q2, s2 = ws_cpu.quant_buffers(64, 512, 1, "cpu")
+    assert ws_cpu.hits == hits_before + 1
+    assert q2.data_ptr() == q1.data_ptr() and s2.data_ptr() == s1.data_ptr()
+    lay1 = ws_cpu.layout_buffers(256, 32, "cpu", slot=0)
+    hits_before = ws_cpu.hits
+    lay2 = ws_cpu.layout_buffers(256, 32, "cpu", slot=0)
+    assert ws_cpu.hits == hits_before + 1
+    assert lay2[0].data_ptr() == lay1[0].data_ptr()
+    p1 = ws_cpu.prefix_buffers(8, "cpu")
+    hits_before = ws_cpu.hits
+    p2 = ws_cpu.prefix_buffers(8, "cpu")
+    assert ws_cpu.hits == hits_before + 1
+    assert p2[0].data_ptr() == p1[0].data_ptr()
+
+    # 2) Indexless accelerator ("cuda" / "musa") and explicit ":0" normalize to the same workspace key!
+    orig_get_mod = torch.get_device_module
+
+    def fake_get_mod(dev):
+        if torch.device(dev).type == "cuda":
+            return SimpleNamespace(current_device=lambda: 0)
+        return orig_get_mod(dev)
+
+    monkeypatch.setattr(torch, "get_device_module", fake_get_mod)
+    ws_acc_a = get_padded_workspace("cuda")
+    ws_acc_b = get_padded_workspace("cuda:0")
+    ws_acc_1 = get_padded_workspace("cuda:1")
+    assert ws_acc_a is ws_acc_b
+    assert ws_acc_a is not ws_acc_1
+
+    # 3) Scoped clear_padded_workspaces(device) clears ONLY that device!
+    ws_acc_a.quant_buffers(64, 512, 1, "cpu")
+    ws_acc_1.quant_buffers(64, 512, 1, "cpu")
+    assert clear_padded_workspaces("cuda") is True
+    assert ws_acc_a.alloc_bytes == 0
+    assert ws_acc_1.alloc_bytes > 0
+    assert ws_cpu.alloc_bytes > 0
+
+    # DecodeGuard.prepare(runner) clears ONLY runner.device's workspace!
+    rt = SimpleNamespace(
+        empty_cache=lambda: None,
+        mem_get_info=lambda: (HEADROOM if ws_cpu.alloc_bytes == 0 else HEADROOM - 1, 80 * 2**30),
+    )
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda d: rt if torch.device(d).type == "cpu" else fake_get_mod(d),
+    )
+    guard = DecodeGuard({0: Layer([], [], 0, 2, handle=torch.zeros(1))})
+    guard.prepare(SimpleNamespace(is_main_process=True, device="cpu"))
+    assert ws_cpu.alloc_bytes == 0
+    assert ws_acc_1.alloc_bytes > 0  # Other device untouched!
+    guard.restore()
+
+    # 4) Forked child PID gets its own isolated workspace & clear only affects current PID!
+    real_pid = os.getpid()
+    parent_ws = get_padded_workspace("cpu")
+    parent_ws.quant_buffers(32, 512, 1, "cpu")
+    monkeypatch.setattr(os, "getpid", lambda: real_pid + 99999)
+    child_ws = get_padded_workspace("cpu")
+    assert child_ws is not parent_ws
+    assert child_ws.alloc_bytes == 0
+    child_ws.quant_buffers(32, 512, 1, "cpu")
+    assert clear_padded_workspaces() is True
+    assert child_ws.alloc_bytes == 0
+    assert parent_ws.alloc_bytes > 0  # Parent workspace untouched by child clear!
+    monkeypatch.undo()
+    clear_padded_workspaces()

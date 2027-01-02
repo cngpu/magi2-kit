@@ -68,7 +68,7 @@ class ExpertStream:
     ``profiler is None``).
     """
 
-    def __init__(self, device, resident, *, profiler=None):
+    def __init__(self, device, resident, *, profiler=None, profile_h2d: bool = False):
         self.device = torch.device(device)
         self.first = 2 + resident
         self.runtime = None if self.device.type == "cpu" else torch.get_device_module(self.device)
@@ -77,12 +77,63 @@ class ExpertStream:
         self.host: dict[int, Bank] = {}
         self.slots: dict[int, _Slot] = {}
         self._profiler = profiler
+        self._profile_h2d = bool(profile_h2d or profiler is not None)
+        self._pending_wait_events: list[tuple[object, object]] = []
+        if profiler is not None and callable(getattr(profiler, "register_flush", None)):
+            profiler.register_flush(self.flush_h2d_events)
         self._first_index: int | None = None
         self._last_index: int | None = None
         self.layers_fetched: int = 0
         self.prefetch_hits: int = 0
         self.h2d_wait_ms: float = 0.0
         self.host_bytes: int = 0
+
+    def _make_timing_event(self):
+        if self.runtime is None:
+            return None
+        event_cls = getattr(self.runtime, "Event", None)
+        if event_cls is None:
+            return None
+        try:
+            ev = event_cls(enable_timing=True)
+        except TypeError:
+            return None
+        if not callable(getattr(ev, "elapsed_time", None)):
+            return None
+        return ev
+
+    def flush_h2d_events(self, *, sync: bool = True) -> float:
+        """Drain recorded async H2D wait event pairs into ``h2d_wait_ms`` and ``profiler``."""
+        if not self._pending_wait_events:
+            return 0.0
+        if sync:
+            ready = self._pending_wait_events
+            self._pending_wait_events = []
+            for _, end_ev in ready:
+                query = getattr(end_ev, "query", None)
+                if callable(query) and query():
+                    continue
+                end_ev.synchronize()
+        else:
+            ready = []
+            remaining = []
+            for pair in self._pending_wait_events:
+                query = getattr(pair[1], "query", None)
+                if callable(query) and query():
+                    ready.append(pair)
+                else:
+                    remaining.append(pair)
+            self._pending_wait_events = remaining
+        total_ms = 0.0
+        for start_ev, end_ev in ready:
+            dt = float(start_ev.elapsed_time(end_ev))
+            if dt > 0.0:
+                total_ms += dt
+        if total_ms > 0.0:
+            self.h2d_wait_ms += total_ms
+            if self._profiler is not None:
+                self._profiler.record_stream_wait(total_ms)
+        return total_ms
 
     def host_tensor(self, t):
         if self.pin:
@@ -167,6 +218,8 @@ class ExpertStream:
             and self._first_index in self.host
         ):
             self._stage(self._first_index)
+            if self._pending_wait_events:
+                self.flush_h2d_events(sync=False)
 
     @contextmanager
     def acquire(self, layer):
@@ -176,16 +229,24 @@ class ExpertStream:
         slot = self._stage(layer.index)
         if self.runtime:
             compute = self.runtime.current_stream(self.device)
-            if self._profiler is not None:
-                # Synchronize the compute stream up to this point, then time only
-                # the residual host/compute stall waiting for slot.ready.
-                compute.synchronize()
-                t0 = time.perf_counter()
-                slot.ready.synchronize()
-                wait_ms = (time.perf_counter() - t0) * 1000.0
-                self.h2d_wait_ms += wait_ms
-                self._profiler.record_stream_wait(wait_ms)
-                compute.wait_event(slot.ready)
+            if self._profile_h2d:
+                start_ev = self._make_timing_event()
+                if start_ev is not None:
+                    end_ev = self._make_timing_event()
+                    start_ev.record(compute)
+                    compute.wait_event(slot.ready)
+                    end_ev.record(compute)
+                    self._pending_wait_events.append((start_ev, end_ev))
+                else:
+                    # Fallback for mock streams without enable_timing events.
+                    compute.synchronize()
+                    t0 = time.perf_counter()
+                    slot.ready.synchronize()
+                    wait_ms = (time.perf_counter() - t0) * 1000.0
+                    self.h2d_wait_ms += wait_ms
+                    if self._profiler is not None:
+                        self._profiler.record_stream_wait(wait_ms)
+                    compute.wait_event(slot.ready)
             else:
                 compute.wait_event(slot.ready)
         elif self._profiler is not None:
@@ -205,6 +266,7 @@ class ExpertStream:
             for slot in self.slots.values():
                 if slot.consumed is not None:
                     slot.consumed.synchronize()
+        self.flush_h2d_events(sync=True)
         self.slots.clear()
 
     def close(self):
