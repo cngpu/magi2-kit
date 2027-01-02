@@ -200,8 +200,8 @@ def gather_to_padded_fp8(
         out_q.zero_()
         out_s.fill_(1.0)
     if n_valid:
-        gathered_q = q_u8 if src_long is None else q_u8.index_select(0, src_long)
-        gathered_s = s_x if src_long is None else s_x.index_select(0, src_long)
+        gathered_q = q_u8[:n_valid] if src_long is None else q_u8.index_select(0, src_long)
+        gathered_s = s_x[:n_valid] if src_long is None else s_x.index_select(0, src_long)
         out_q.index_copy_(0, dst_long, gathered_q)
         out_s.index_copy_(0, dst_long, gathered_s)
     return out_q.view(torch.float8_e4m3fn), out_s

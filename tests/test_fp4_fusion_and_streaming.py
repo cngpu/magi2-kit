@@ -1286,6 +1286,50 @@ def test_b4_legacy_three_symbol_lib_fallbacks_and_gather_non_mult4_h256(monkeypa
         assert gf_s[1].item() == 1.0 and gf_s[3].item() == 1.0
         assert (gf_q.view(torch.uint8)[0] != 0).any() and (gf_q.view(torch.uint8)[2] != 0).any()
 
+    # B1 regression: 4-row block=True, rot=0, dst=None, pad_to_valid!=None on legacy 3-symbol lib
+    # must pass use_pad_dst=0 & block128_scale=1 so block-128 scales match 7-symbol and fused_ops!
+    x_src4 = torch.randn(4, 512, dtype=torch.bfloat16)
+    tok4 = torch.tensor([0, 1], dtype=torch.int64)
+    p2v4 = torch.tensor([0, -1, 1, -1], dtype=torch.int32)
+    b1_calls: list[tuple[int, int]] = []
+    orig_legacy_gather = ops_legacy.lib.launch_gather_fp8_d512
+
+    def spy_legacy_gather(*args):
+        # Signature: x, src, pad, q, s, n_rows, rot, block128_scale, use_pad_dst, stream
+        b1_calls.append((int(args[7]), int(args[8])))
+        return orig_legacy_gather(*args)
+
+    ops_legacy.lib.launch_gather_fp8_d512 = spy_legacy_gather
+    try:
+        gf_bq, gf_bs = ops_full.gather(x_src4, tok4, None, 4, 0, True, pad_to_valid=p2v4)
+        gl_bq, gl_bs = ops_legacy.gather(x_src4, tok4, None, 4, 0, True, pad_to_valid=p2v4)
+    finally:
+        ops_legacy.lib.launch_gather_fp8_d512 = orig_legacy_gather
+    assert b1_calls == [(1, 0)], f"expected (block128_scale=1, use_pad_dst=0), got {b1_calls}"
+    assert gl_bs.shape == (4, 4) and gf_bs.shape == (4, 4)
+    assert torch.equal(gf_bq.view(torch.uint8), gl_bq.view(torch.uint8))
+    assert torch.equal(gf_bs, gl_bs)
+    assert torch.allclose(gl_bs[1], torch.ones(4)) and torch.allclose(gl_bs[3], torch.ones(4))
+
+    # B2 regression: partial identity scatter (tok_idx=None, 0 < n_valid < len(q_x)) must match
+    # native kernel across fused_ops, 7-symbol/legacy gather_to_padded, and NativeOps.swiglu.
+    dst_partial = torch.tensor([2, 0], dtype=torch.int64)
+    ref_pq, ref_ps = ops_full.gather_to_padded(q_x, s_x, None, dst_partial, 3, validate_indices=True)
+    for vi in (True, False):
+        leg_pq, leg_ps = ops_legacy.gather_to_padded(q_x, s_x, None, dst_partial, 3, validate_indices=vi)
+        assert torch.equal(ref_pq.view(torch.uint8), leg_pq.view(torch.uint8))
+        assert torch.equal(ref_ps, leg_ps)
+    fo_pq, fo_ps = fused_ops.gather_to_padded_fp8(q_x, s_x, None, dst_partial, 3)
+    assert torch.equal(ref_pq.view(torch.uint8), fo_pq.view(torch.uint8))
+    assert torch.equal(ref_ps, fo_ps)
+    assert torch.equal(fo_pq.view(torch.uint8)[2], q_x.view(torch.uint8)[0])
+    assert torch.equal(fo_pq.view(torch.uint8)[0], q_x.view(torch.uint8)[1])
+    assert (fo_pq.view(torch.uint8)[1] == 0).all() and fo_ps[1].item() == 1.0
+    sw_pq, sw_ps = ops_full.swiglu(gu_asym, False, 0, None, dst_partial, 3)
+    sw_ref_q, sw_ref_s = ops_full.swiglu(gu_asym[:2], False, 0, None, dst_partial, 3)
+    assert torch.equal(sw_pq.view(torch.uint8), sw_ref_q.view(torch.uint8))
+    assert torch.equal(sw_ps, sw_ref_s)
+
 
 def test_b5_expert_stream_async_event_h2d_timing_no_sync_in_acquire():
     events_log: list[str] = []

@@ -339,7 +339,7 @@ class NativeOps:
                     q_u, s_u, tok_c, dst_c, rows, pad_to_valid=pad_to_valid, out=out_buf
                 )
         src = torch.arange(len(x), device=x.device, dtype=torch.int64) if pre else tok_c
-        pad = src if pre else dst_c
+        pad = None if (pre and block) else (src if pre else dst_c)
         out_buf = _buffers(x, rows, 512, block, out=out) if out is not None else None
         q, s = _buffers(x, len(x) if pre else rows, 512, block, out=None if pre else out_buf)
         if not pre and rows > len(src):
