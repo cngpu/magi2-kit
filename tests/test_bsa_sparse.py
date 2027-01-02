@@ -873,13 +873,46 @@ def test_bsa_strict_input_validation_and_scan_limit_fallback(monkeypatch):
             q_work_order=None,
         )
 
-    # Two-level scan limit (> 262,144 items) skips native meta lib and falls back cleanly to PyTorch
+    # Two-level scan limit (> 262,144 items) and int32 nnz limit (BH*N_q*N_kv <= 2**31 - 1)
     assert bsa_mp31._META_SCAN_MAX_ITEMS == 262_144
     musa_dev = SimpleNamespace(type="musa")
-    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_768, 32_768) is True  # 8 * 32768 = 262,144
-    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_769, 32_768) is False  # 262,152 > 262,144
-    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_768, 32_769) is False  # total_k > 262,144
+    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_768, 8_191) is True  # BH*Nq=262,144, nnz<=INT32_MAX
+    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_768, 8_192) is False  # nnz = 2**31 > INT32_MAX
+    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 24_576, 24_576) is False  # nnz = 4.83B overflows int32
+    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 32_769, 4) is False  # total_q = 262,152 > 262,144
+    assert bsa_mp31._can_use_native_meta_scan(musa_dev, 8, 4, 32_769) is False  # total_k = 262,152 > 262,144
     assert bsa_mp31._can_use_native_meta_scan(SimpleNamespace(type="cpu"), 1, 4, 4) is False
+
+    # B2.2: q_work_order must be a permutation (reject duplicates like [0, 0], accept [1, 0])
+    q2 = torch.zeros(1, 1, 256, 128, dtype=torch.bfloat16)
+    k2 = torch.zeros(1, 1, 128, 128, dtype=torch.bfloat16)
+    v2 = torch.ones(1, 1, 128, 128, dtype=torch.bfloat16)
+    idx2 = torch.tensor([[[[0], [1]]]], dtype=torch.int32)
+    with pytest.raises(ValueError, match="permutation"):
+        bsa_mp31.block_sparse_attention(
+            q2, k2, v2, q2k_block_index=idx2, q_work_order=torch.tensor([0, 0], dtype=torch.int32)
+        )
+    out_perm = bsa_mp31.block_sparse_attention(
+        q2, k2, v2, q2k_block_index=idx2, q_work_order=torch.tensor([1, 0], dtype=torch.int32)
+    )
+    assert torch.allclose(out_perm.float(), torch.ones_like(out_perm.float()))
+
+    # B2.3: int64 q2k_block_index out-of-range (e.g. 2**32) must be rejected instead of silently truncating to 0
+    idx_overflow = torch.tensor([[[[1 << 32], [0]]]], dtype=torch.int64)
+    with pytest.raises(ValueError, match="out-of-range|truncate|q2k_block_index"):
+        bsa_mp31.block_sparse_attention(q2, k2, v2, q2k_block_index=idx_overflow)
+    with pytest.raises(ValueError, match="out-of-range|truncate|q2k_block_index"):
+        bsa_mp31.block_sparse_attention(
+            q2, k2, v2, q2k_block_index=idx_overflow, q2k_block_num=torch.ones(1, 1, 2, dtype=torch.int32)
+        )
+    with pytest.raises(TypeError, match="torch.int32"):
+        bsa_mp31.block_sparse_attention(
+            q2, k2, v2, q2k_block_index=torch.zeros(1, 1, 2, 1, dtype=torch.int64), validate_values=False
+        )
+    # Valid -1 padding in active slots remains accepted
+    idx_pad = torch.tensor([[[[0, -1], [-1, 1]]]], dtype=torch.int64)
+    out_pad = bsa_mp31.block_sparse_attention(q2, k2, v2, q2k_block_index=idx_pad)
+    assert torch.allclose(out_pad.float(), torch.ones_like(out_pad.float()))
 
     # Even if load_meta_lib were present on a MUSA-typed device, exceeding limit never calls native meta
     monkeypatch.setattr(bsa_mp31, "_META_SCAN_MAX_ITEMS", 4)

@@ -540,17 +540,20 @@ def bsa_attention(
             max_score_chunk_bytes=cfg.max_score_chunk_bytes,
         )
 
-    out_bhsd, lse_bhs = bsa_fn(
-        q_bhsd,
-        k_bhsd,
-        v_bhsd,
+    # Both build_full_routing and build_topk_routing produce dense uniform int32 routing tables
+    # with every entry in [0, N_k) and exact count k_sel == q2k_idx.shape[-1]. Passing
+    # q2k_block_num=None lets the native kernel use q2k_max_sel directly without extra per-layer sync.
+    call_kwargs = dict(
         q2k_block_index=q2k_idx,
-        q2k_block_num=q2k_num,
+        q2k_block_num=None,
         block_size=cfg.block_size,
         causal=False,
         softmax_scale=scale,
         return_lse=True,
     )
+    if bsa_fn is block_sparse_attention:
+        call_kwargs["validate_values"] = False
+    out_bhsd, lse_bhs = bsa_fn(q_bhsd, k_bhsd, v_bhsd, **call_kwargs)
     del q_bhsd, k_bhsd, v_bhsd, q2k_idx, q2k_num
 
     fold_attention_sinks_(out_bhsd, lse_bhs, sinks)

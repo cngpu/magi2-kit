@@ -27,22 +27,21 @@ def _chunked_swiglu7_interleaved(orig, max_elems=_SWIGLU_INT32_ELEM_LIMIT):
     def wrapped(x, *args, **kwargs):
         if not isinstance(x, torch.Tensor) or x.ndim < 2 or x.numel() < max_elems:
             return orig(x, *args, **kwargs)
+        out = x.new_empty((*x.shape[:-1], x.shape[-1] // 2))
         row_elems = max(1, x.numel() // max(1, x.shape[0]))
         if row_elems < max_elems:
             max_rows = max(1, (max_elems - 1) // row_elems)
-            parts = [
-                orig(x[start : start + max_rows].contiguous(), *args, **kwargs)
-                for start in range(0, x.shape[0], max_rows)
-            ]
-            return torch.cat(parts, dim=0)
+            for start in range(0, x.shape[0], max_rows):
+                end = min(start + max_rows, x.shape[0])
+                out[start:end].copy_(orig(x[start:end].contiguous(), *args, **kwargs))
+            return out
         flat = x.reshape(-1, x.shape[-1])
+        out_flat = out.view(-1, out.shape[-1])
         flat_max_rows = max(1, (max_elems - 1) // max(1, flat.shape[-1]))
-        parts = [
-            orig(flat[start : start + flat_max_rows].contiguous(), *args, **kwargs)
-            for start in range(0, flat.shape[0], flat_max_rows)
-        ]
-        out_flat = torch.cat(parts, dim=0)
-        return out_flat.reshape(*x.shape[:-1], out_flat.shape[-1])
+        for start in range(0, flat.shape[0], flat_max_rows):
+            end = min(start + flat_max_rows, flat.shape[0])
+            out_flat[start:end].copy_(orig(flat[start:end].contiguous(), *args, **kwargs))
+        return out
 
     return wrapped
 

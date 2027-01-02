@@ -249,6 +249,9 @@ def _validate_bsa_inputs(
         if validate_values and total_tiles > 0:
             if bool(((q_work_order < 0) | (q_work_order >= total_tiles)).any().item()):
                 raise ValueError(f"q_work_order values must be in [0, {total_tiles})")
+            counts = torch.bincount(q_work_order.to(torch.int64), minlength=total_tiles)
+            if not bool(counts.eq(1).all().item()):
+                raise ValueError("q_work_order must be a permutation of [0, B * H_q * N_q) with no duplicates")
 
     if block_mask is not None:
         if block_mask.device != q.device:
@@ -305,6 +308,10 @@ def _validate_bsa_inputs(
             )
         max_sel = int(q2k_block_index.shape[3])
         _check_int32("q2k_max_sel", max_sel)
+        if not validate_values and q2k_block_index.dtype != torch.int32:
+            raise TypeError(
+                f"q2k_block_index must be torch.int32 when validate_values=False, got {q2k_block_index.dtype}"
+            )
         if q2k_block_num is not None:
             if q2k_block_num.device != q.device:
                 raise ValueError(
@@ -321,6 +328,17 @@ def _validate_bsa_inputs(
             if validate_values and q2k_block_num.numel() > 0:
                 if bool(((q2k_block_num < 0) | (q2k_block_num > max_sel)).any().item()):
                     raise ValueError(f"q2k_block_num values must be in [0, {max_sel}]")
+        if validate_values and q2k_block_index.numel() > 0:
+            idx_vals = q2k_block_index
+            bad = (idx_vals < -1) | (idx_vals >= N_kv)
+            if q2k_block_num is not None:
+                slot_pos = torch.arange(max_sel, device=idx_vals.device, dtype=torch.int64)
+                active_slot = slot_pos < q2k_block_num.to(torch.int64).unsqueeze(-1)
+                bad = bad & active_slot
+            if bool(bad.any().item()):
+                raise ValueError(
+                    f"q2k_block_index active entries must be in [-1, {N_kv}); out-of-range values would corrupt or silently truncate in int32"
+                )
     elif B > 0 and S_q > 0 and S_kv > 0:
         raise ValueError("Provide one of: q2k_block_index, (q2k_indptr, q2k_indices), or block_mask")
 
@@ -438,12 +456,14 @@ def block_sizes_to_valid_bits(
 
 
 def _can_use_native_meta_scan(dev, bh: int, n_q: int, n_kv: int) -> bool:
-    """Return True iff bsa_meta.mu's two-level scan (<= 262,144 items) can safely handle this mask."""
+    """Return True iff bsa_meta.mu's two-level scan (<= 262,144 items) and int32 nnz can safely handle this mask."""
     total_q = bh * n_q
     total_k = bh * n_kv
+    max_nnz = bh * n_q * n_kv
     return (
         _device_type(dev) == "musa"
         and max(total_q, total_k) <= _META_SCAN_MAX_ITEMS
+        and max_nnz <= _INT32_MAX
         and bh <= _INT32_MAX
         and n_q <= _INT32_MAX
         and n_kv <= _INT32_MAX
