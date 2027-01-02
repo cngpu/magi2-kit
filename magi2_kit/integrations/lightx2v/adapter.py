@@ -1,5 +1,7 @@
 """Packed-bank adapter for LightX2V ddc71f14. One model per worker."""
 
+import importlib
+import warnings
 from bisect import bisect_left
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
@@ -16,6 +18,33 @@ from .moe_profiler import stage_timer
 from .streaming import Bank, ExpertStream, Layer
 
 _W13_BUDGET_BYTES = 2**30
+_SWIGLU_INT32_ELEM_LIMIT = 1 << 31
+
+
+def _chunked_swiglu7_interleaved(orig, max_elems=_SWIGLU_INT32_ELEM_LIMIT):
+    """Guard LightX2V MUSA dense SwiGLU against Triton int32 element-count overflow (>= 2**31)."""
+
+    def wrapped(x, *args, **kwargs):
+        if not isinstance(x, torch.Tensor) or x.ndim < 2 or x.numel() < max_elems:
+            return orig(x, *args, **kwargs)
+        row_elems = max(1, x.numel() // max(1, x.shape[0]))
+        if row_elems < max_elems:
+            max_rows = max(1, (max_elems - 1) // row_elems)
+            parts = [
+                orig(x[start : start + max_rows].contiguous(), *args, **kwargs)
+                for start in range(0, x.shape[0], max_rows)
+            ]
+            return torch.cat(parts, dim=0)
+        flat = x.reshape(-1, x.shape[-1])
+        flat_max_rows = max(1, (max_elems - 1) // max(1, flat.shape[-1]))
+        parts = [
+            orig(flat[start : start + flat_max_rows].contiguous(), *args, **kwargs)
+            for start in range(0, flat.shape[0], flat_max_rows)
+        ]
+        out_flat = torch.cat(parts, dim=0)
+        return out_flat.reshape(*x.shape[:-1], out_flat.shape[-1])
+
+    return wrapped
 
 
 def _interleave(x):
@@ -438,6 +467,7 @@ def hooks(
     resident=None,
     runner_cls=None,
     scheduler_cls=None,
+    pre_infer_cls=None,
     stats=None,
     headroom=None,
     profiler=None,
@@ -453,6 +483,7 @@ def hooks(
     original_route = getattr(kernels, "_route_tokens_torch", None)
     sparse_enabled = sparse_attn is not None and sparse_attn.enabled
     step_state = SparseStepState() if sparse_enabled else None
+    warned_missing_sage = False
 
     def route(
         tokens,
@@ -494,6 +525,7 @@ def hooks(
         return result
 
     def flash(q, k, v, sinks, used_tokens, softmax_scale):
+        nonlocal warned_missing_sage
         if sparse_enabled:
             out = bsa_attention(
                 q,
@@ -508,13 +540,21 @@ def hooks(
             if out is not None:
                 return out
         if sage:
-            from mate import sage_attn_quantized
+            try:
+                from mate import sage_attn_quantized
+            except ImportError:
+                if not warned_missing_sage:
+                    warned_missing_sage = True
+                    warnings.warn(
+                        "mate.sage_attn_quantized unavailable; falling back to dense FlashAttention",
+                        RuntimeWarning,
+                    )
+            else:
+                from ...backends.musa_mp31 import sage_attention
 
-            from ...backends.musa_mp31 import sage_attention
-
-            out = sage_attention(sage_attn_quantized, q, k, v, sinks, used_tokens, softmax_scale)
-            if out is not None:
-                return out
+                out = sage_attention(sage_attn_quantized, q, k, v, sinks, used_tokens, softmax_scale)
+                if out is not None:
+                    return out
         return original_flash(q, k, v, sinks, used_tokens, softmax_scale)
 
     original_ops = [mod.magi2_mh_moe_ranked_op for mod in modules]
@@ -681,10 +721,27 @@ def hooks(
             if original_flash is None:
                 raise RuntimeError("LightX2V sink attention ABI changed")
             stack.enter_context(patch.object(kernels, "_flash_with_sinks", flash))
-        if sparse_enabled and (runner_cls is not None or scheduler_cls is not None):
-            stack.enter_context(step_state.observe(runner_cls, scheduler_cls))
+        if sparse_enabled and (
+            runner_cls is not None or scheduler_cls is not None or pre_infer_cls is not None
+        ):
+            stack.enter_context(step_state.observe(runner_cls, scheduler_cls, pre_infer_cls))
         if original_route is not None:
             stack.enter_context(patch.object(kernels, "_route_tokens_torch", route))
+        swiglu_targets = [
+            mod for mod in modules if callable(getattr(mod, "magi2_swiglu7_interleaved_op", None))
+        ]
+        if not swiglu_targets:
+            try:
+                k_mod = importlib.import_module("lightx2v.models.networks.magi2.kernels")
+                if callable(getattr(k_mod, "magi2_swiglu7_interleaved_op", None)):
+                    swiglu_targets.append(k_mod)
+            except ImportError:
+                pass
+        for mod in swiglu_targets:
+            orig_swiglu = getattr(mod, "magi2_swiglu7_interleaved_op")
+            stack.enter_context(
+                patch.object(mod, "magi2_swiglu7_interleaved_op", _chunked_swiglu7_interleaved(orig_swiglu))
+            )
         if runner_cls is not None:
             stack.enter_context(decode_hooks(runner_cls, guard))
         original_shapes = io.checkpoint_shapes

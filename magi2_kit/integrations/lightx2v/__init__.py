@@ -1,5 +1,6 @@
 """Translate kit profiles to native LightX2V startup configuration."""
 
+import argparse
 import json
 import math
 import os
@@ -98,6 +99,11 @@ def deployment(profile, model, base=None, text_encoder=None):
         cfg["text_encoder_ckpt"] = str(Path(text_encoder).resolve())
     if policy in ("full-fp8-channel", BACKBONE):
         cfg.update(dit_quantized=True, dit_quant_scheme="fp8-triton")
+    if profile.get("token_chunk_size") is not None:
+        chunk_size = int(profile["token_chunk_size"])
+        if chunk_size < 1:
+            raise ValueError(f"token_chunk_size must be a positive integer, got {chunk_size}")
+        cfg["token_chunk_size"] = chunk_size
     sparse_mode = normalize_sparse_mode(profile.get("sparse_attn", "off"))
     if sparse_mode != "off":
         first, last = parse_dense_steps(profile.get("sparse_dense_steps", (2, 2)))
@@ -163,7 +169,10 @@ def add_arguments(parser, *, serving=False):
         "--activation", choices=["fp8", "bf16"], help="override INT4 activation precision"
     )
     parser.add_argument(
-        "--sage", action="store_true", help="MATE SageAttention including non-aligned sequence tails"
+        "--sage",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="MATE SageAttention including non-aligned sequence tails (use --no-sage to disable profile default)",
     )
     parser.add_argument(
         "--sparse-attn",
@@ -224,7 +233,7 @@ def run(args):
         if args.sparse_dense_steps is not None
         else profile.get("sparse_dense_steps", (2, 2))
     )
-    sage = bool(args.sage or profile.get("sage", False))
+    sage = bool(args.sage) if args.sage is not None else bool(profile.get("sage", False))
     musa = profile["backend"] == "musa_mp31"
     if sage and not musa:
         raise ValueError("--sage requires MUSA")

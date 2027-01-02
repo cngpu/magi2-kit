@@ -6,6 +6,8 @@ import math
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple, Union
 
+from ...kernels.bsa_spec import SUPPORTED_BLOCK_SIZES, parse_block_size, validate_block_size
+
 SPARSE_MODES = ("off", "bsa", "bsa-full")
 _MODE_ALIASES = {
     "off": "off",
@@ -15,8 +17,10 @@ _MODE_ALIASES = {
     "bsa-full": "bsa-full",
     "full": "bsa-full",
 }
-_SUPPORTED_BLOCK_SIZES = ((64, 64), (128, 128), (128, 64))
-DEFAULT_MAX_SCORE_CHUNK_BYTES = 64 * 1024 * 1024
+_SUPPORTED_BLOCK_SIZES = SUPPORTED_BLOCK_SIZES
+# Bounds the per-chunk FP32 block-score tensor [B, H_q, chunk, N_k] to <= 32 MiB
+# so transient score + top-k working memory stays well under 100 MiB even at 30s (S ~ 680K).
+DEFAULT_MAX_SCORE_CHUNK_BYTES = 32 * 1024 * 1024
 
 
 def normalize_sparse_mode(mode: Optional[str]) -> str:
@@ -26,20 +30,6 @@ def normalize_sparse_mode(mode: Optional[str]) -> str:
     if key not in _MODE_ALIASES:
         raise ValueError(f"unsupported sparse attention mode {mode!r}; expected one of {SPARSE_MODES}")
     return _MODE_ALIASES[key]
-
-
-def parse_block_size(block_size: Union[int, Sequence[int]]) -> Tuple[int, int]:
-    if isinstance(block_size, int):
-        bm, bn = block_size, block_size
-    elif isinstance(block_size, Sequence) and len(block_size) == 2:
-        bm, bn = int(block_size[0]), int(block_size[1])
-    else:
-        raise ValueError(f"invalid block_size {block_size!r}")
-    if (bm, bn) not in _SUPPORTED_BLOCK_SIZES:
-        raise ValueError(
-            f"Unsupported block_size={(bm, bn)}; supported: (64, 64), (128, 128), (128, 64)"
-        )
-    return bm, bn
 
 
 def parse_dense_steps(spec: Union[str, Sequence[int], None]) -> Tuple[int, int]:
@@ -103,7 +93,7 @@ class SparseAttnConfig:
     def __post_init__(self):
         norm = normalize_sparse_mode(self.mode)
         object.__setattr__(self, "mode", norm)
-        bm, bn = parse_block_size(self.block_size)
+        bm, bn = validate_block_size(self.block_size)
         object.__setattr__(self, "block_size", (bm, bn))
         if not math.isfinite(self.keep_ratio) or not (0.0 < self.keep_ratio <= 1.0):
             raise ValueError(f"sparse_keep_ratio must be in (0, 1], got {self.keep_ratio!r}")

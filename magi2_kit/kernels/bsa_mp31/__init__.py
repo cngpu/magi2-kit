@@ -20,11 +20,15 @@ from typing import Optional, Tuple, Union
 
 import torch
 
+from ..bsa_spec import parse_block_size, validate_block_size
 from .jit_build import CSRC_DIR, compile_and_load
 
 FWD_SOURCE = CSRC_DIR / "bsa_fwd_mp31.mu"
 META_SOURCE = CSRC_DIR / "bsa_meta.mu"
 COMMON_HEADER = CSRC_DIR / "bsa_common.muh"
+
+_INT32_MAX = (1 << 31) - 1
+_META_SCAN_MAX_ITEMS = 262_144
 
 
 def _bind_fwd(lib: ctypes.CDLL) -> ctypes.CDLL:
@@ -42,7 +46,7 @@ def _bind_meta(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.bsa_pack_valid_bits.restype = i32
     lib.bsa_block_sizes_to_bits.argtypes = [vp, vp, i32, i32, i32, i32, vp]
     lib.bsa_block_sizes_to_bits.restype = i32
-    lib.bsa_mask_count_and_scan.argtypes = [vp] * 7 + [i32, i32, i32, vp]
+    lib.bsa_mask_count_and_scan.argtypes = [vp] * 8 + [i32, i32, i32, vp]
     lib.bsa_mask_count_and_scan.restype = i32
     lib.bsa_mask_fill_csr_csc.argtypes = [vp] * 5 + [i32, i32, i32, vp]
     lib.bsa_mask_fill_csr_csc.restype = i32
@@ -149,16 +153,176 @@ def _dtype_id(dt: torch.dtype) -> int:
     raise TypeError(f"bsa_mp31 supports torch.bfloat16 and torch.float16, got {dt}")
 
 
-def parse_block_size(block_size: Union[int, Tuple[int, int]]) -> Tuple[int, int]:
-    if isinstance(block_size, int):
-        bm, bn = block_size, block_size
-    else:
-        bm, bn = int(block_size[0]), int(block_size[1])
-    if (bm, bn) not in ((64, 64), (128, 128), (128, 64)):
+def _check_int32(name: str, value: int) -> None:
+    if value < 0 or value > _INT32_MAX:
+        raise ValueError(f"{name}={value} exceeds int32 range [0, {_INT32_MAX}]")
+
+
+def _is_int_tensor(t: torch.Tensor) -> bool:
+    return not t.is_floating_point() and not t.is_complex() and t.dtype != torch.bool
+
+
+def _validate_bsa_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    B: int,
+    H_q: int,
+    H_kv: int,
+    S_q: int,
+    S_kv: int,
+    N_q: int,
+    N_kv: int,
+    q2k_block_index: Optional[torch.Tensor],
+    q2k_block_num: Optional[torch.Tensor],
+    q2k_indptr: Optional[torch.Tensor],
+    q2k_indices: Optional[torch.Tensor],
+    block_mask: Optional[torch.Tensor],
+    q_valid_bits: Optional[torch.Tensor],
+    kv_valid_bits: Optional[torch.Tensor],
+    q_work_order: Optional[torch.Tensor],
+    validate_values: bool = True,
+) -> None:
+    if k.device != q.device or v.device != q.device:
+        raise ValueError(f"Q/K/V devices must match; got Q={q.device}, K={k.device}, V={v.device}")
+    if k.dtype != q.dtype or v.dtype != q.dtype:
+        raise ValueError(f"Q/K/V dtypes must match; got Q={q.dtype}, K={k.dtype}, V={v.dtype}")
+    if k.shape[0] != B or v.shape[0] != B:
         raise ValueError(
-            f"Unsupported block_size={(bm, bn)}; supported: (64, 64), (128, 128), (128, 64)"
+            f"Q/K/V batch sizes must match; got Q={B}, K={k.shape[0]}, V={v.shape[0]}"
         )
-    return bm, bn
+    if q.shape[-1] != 128 or k.shape[-1] != 128 or v.shape != k.shape:
+        raise ValueError(
+            f"Expected D=128 and matching K/V shapes; got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+        )
+    if H_q <= 0 or H_kv <= 0 or H_q % H_kv != 0:
+        raise ValueError(f"H_q ({H_q}) must be a positive multiple of H_kv ({H_kv})")
+
+    _check_int32("B", B)
+    _check_int32("H_q", H_q)
+    _check_int32("H_kv", H_kv)
+    _check_int32("S_q", S_q)
+    _check_int32("S_kv", S_kv)
+    _check_int32("N_q", N_q)
+    _check_int32("N_kv", N_kv)
+    _check_int32("B * H_q", B * H_q)
+    total_tiles = B * H_q * N_q
+    _check_int32("B * H_q * N_q", total_tiles)
+    _check_int32("num_q_sub64", (S_q + 63) // 64)
+    _check_int32("num_kv_sub64", (S_kv + 63) // 64)
+
+    if (q2k_indptr is None) != (q2k_indices is None):
+        raise ValueError("q2k_indptr and q2k_indices must be provided together")
+
+    if q_valid_bits is not None:
+        if q_valid_bits.device != q.device:
+            raise ValueError(f"q_valid_bits device {q_valid_bits.device} != Q device {q.device}")
+        if not _is_int_tensor(q_valid_bits):
+            raise TypeError(f"q_valid_bits must be an integer tensor, got {q_valid_bits.dtype}")
+        expected_q_bits = (B, (S_q + 63) // 64, 2)
+        if tuple(q_valid_bits.shape) != expected_q_bits:
+            raise ValueError(
+                f"q_valid_bits shape {tuple(q_valid_bits.shape)} != expected {expected_q_bits}"
+            )
+
+    if kv_valid_bits is not None:
+        if kv_valid_bits.device != q.device:
+            raise ValueError(f"kv_valid_bits device {kv_valid_bits.device} != Q device {q.device}")
+        if not _is_int_tensor(kv_valid_bits):
+            raise TypeError(f"kv_valid_bits must be an integer tensor, got {kv_valid_bits.dtype}")
+        expected_kv_bits = (B, (S_kv + 63) // 64, 2)
+        if tuple(kv_valid_bits.shape) != expected_kv_bits:
+            raise ValueError(
+                f"kv_valid_bits shape {tuple(kv_valid_bits.shape)} != expected {expected_kv_bits}"
+            )
+
+    if q_work_order is not None:
+        if q_work_order.device != q.device:
+            raise ValueError(f"q_work_order device {q_work_order.device} != Q device {q.device}")
+        if not _is_int_tensor(q_work_order):
+            raise TypeError(f"q_work_order must be an integer tensor, got {q_work_order.dtype}")
+        if q_work_order.ndim != 1 or q_work_order.shape[0] != total_tiles:
+            raise ValueError(
+                f"q_work_order shape {tuple(q_work_order.shape)} != expected ({total_tiles},)"
+            )
+        if validate_values and total_tiles > 0:
+            if bool(((q_work_order < 0) | (q_work_order >= total_tiles)).any().item()):
+                raise ValueError(f"q_work_order values must be in [0, {total_tiles})")
+
+    if block_mask is not None:
+        if block_mask.device != q.device:
+            raise ValueError(f"block_mask device {block_mask.device} != Q device {q.device}")
+        expected_mask = (B, H_q, N_q, N_kv)
+        if tuple(block_mask.shape) != expected_mask:
+            raise ValueError(
+                f"block_mask shape {tuple(block_mask.shape)} != expected {expected_mask}"
+            )
+    elif q2k_indptr is not None and q2k_indices is not None:
+        if q2k_indptr.device != q.device or q2k_indices.device != q.device:
+            raise ValueError(
+                f"CSR routing tensors must be on Q device {q.device}; "
+                f"got indptr={q2k_indptr.device}, indices={q2k_indices.device}"
+            )
+        if not _is_int_tensor(q2k_indptr) or not _is_int_tensor(q2k_indices):
+            raise TypeError(
+                f"q2k_indptr and q2k_indices must be integer tensors, got {q2k_indptr.dtype}, {q2k_indices.dtype}"
+            )
+        if q2k_indptr.ndim != 1 or q2k_indptr.shape[0] != total_tiles + 1:
+            raise ValueError(
+                f"q2k_indptr shape {tuple(q2k_indptr.shape)} != expected ({total_tiles + 1},)"
+            )
+        if q2k_indices.ndim != 1:
+            raise ValueError(f"q2k_indices must be 1D, got shape {tuple(q2k_indices.shape)}")
+        if validate_values:
+            first = int(q2k_indptr[0].item())
+            if first != 0:
+                raise ValueError(f"q2k_indptr[0] must be 0, got {first}")
+            if q2k_indptr.numel() > 1 and bool((q2k_indptr[1:] < q2k_indptr[:-1]).any().item()):
+                raise ValueError("q2k_indptr must be monotonically non-decreasing")
+            last = int(q2k_indptr[-1].item())
+            _check_int32("q2k_indptr[-1]", last)
+            if last > q2k_indices.numel():
+                raise ValueError(
+                    f"q2k_indptr[-1]={last} exceeds q2k_indices length {q2k_indices.numel()}"
+                )
+            if last > 0:
+                active = q2k_indices[:last]
+                if bool(((active < 0) | (active >= N_kv)).any().item()):
+                    raise ValueError(f"q2k_indices entries must be in [0, {N_kv})")
+    elif q2k_block_index is not None:
+        if q2k_block_index.device != q.device:
+            raise ValueError(
+                f"q2k_block_index device {q2k_block_index.device} != Q device {q.device}"
+            )
+        if not _is_int_tensor(q2k_block_index):
+            raise TypeError(
+                f"q2k_block_index must be an integer tensor, got {q2k_block_index.dtype}"
+            )
+        if q2k_block_index.ndim != 4 or tuple(q2k_block_index.shape[:3]) != (B, H_q, N_q):
+            raise ValueError(
+                f"q2k_block_index shape {tuple(q2k_block_index.shape)} must have prefix {(B, H_q, N_q)}"
+            )
+        max_sel = int(q2k_block_index.shape[3])
+        _check_int32("q2k_max_sel", max_sel)
+        if q2k_block_num is not None:
+            if q2k_block_num.device != q.device:
+                raise ValueError(
+                    f"q2k_block_num device {q2k_block_num.device} != Q device {q.device}"
+                )
+            if not _is_int_tensor(q2k_block_num):
+                raise TypeError(
+                    f"q2k_block_num must be an integer tensor, got {q2k_block_num.dtype}"
+                )
+            if tuple(q2k_block_num.shape) != (B, H_q, N_q):
+                raise ValueError(
+                    f"q2k_block_num shape {tuple(q2k_block_num.shape)} != expected {(B, H_q, N_q)}"
+                )
+            if validate_values and q2k_block_num.numel() > 0:
+                if bool(((q2k_block_num < 0) | (q2k_block_num > max_sel)).any().item()):
+                    raise ValueError(f"q2k_block_num values must be in [0, {max_sel}]")
+    elif B > 0 and S_q > 0 and S_kv > 0:
+        raise ValueError("Provide one of: q2k_block_index, (q2k_indptr, q2k_indices), or block_mask")
 
 
 def _pack_valid_bits_torch(valid: torch.Tensor) -> torch.Tensor:
@@ -196,18 +360,24 @@ def _unpack_valid_bits(bits: torch.Tensor, seq_len: int) -> torch.Tensor:
 @torch.no_grad()
 def pack_valid_bits(valid: torch.Tensor) -> torch.Tensor:
     """Pack boolean token validity `[B, S]` (or `[B, N, T]`) into `int32[B, ceil(S/64), 2]` bitmask."""
-    if valid.device.type == "musa" and (meta := load_meta_lib()) is not None:
-        if valid.ndim == 3:
-            B, N, T = valid.shape
-            valid_2d = valid.reshape(B, N * T)
-        elif valid.ndim == 2:
-            B = valid.shape[0]
-            valid_2d = valid
-        else:
-            raise ValueError(f"valid must have shape [B, S] or [B, N, T], got {tuple(valid.shape)}")
-        S = valid_2d.shape[1]
+    if valid.ndim == 3:
+        B, N, T = valid.shape
+        valid_2d = valid.reshape(B, N * T)
+    elif valid.ndim == 2:
+        B = valid.shape[0]
+        valid_2d = valid
+    else:
+        raise ValueError(f"valid must have shape [B, S] or [B, N, T], got {tuple(valid.shape)}")
+    S = valid_2d.shape[1]
+    num_sub64 = (S + 63) // 64
+    if (
+        valid.device.type == "musa"
+        and B <= _INT32_MAX
+        and S <= _INT32_MAX
+        and num_sub64 <= _INT32_MAX
+        and (meta := load_meta_lib()) is not None
+    ):
         v_u8 = valid_2d.to(torch.uint8).contiguous()
-        num_sub64 = (S + 63) // 64
         bits = torch.empty((B, num_sub64, 2), device=valid.device, dtype=torch.int32)
         rc = meta.bsa_pack_valid_bits(
             _ptr(v_u8), _ptr(bits), ctypes.c_int32(B), ctypes.c_int32(S), _stream_ptr(v_u8)
@@ -223,6 +393,10 @@ def block_sizes_to_valid_bits(
     block_sizes: torch.Tensor, batch_size: int, block_size: int
 ) -> torch.Tensor:
     """Convert `[N_blk]` or `[B, N_blk]` prefix valid token counts into `int32[B, N_blk*(block_size//64), 2]`."""
+    if block_size not in (64, 128):
+        raise ValueError(f"block_size must be 64 or 128, got {block_size}")
+    if batch_size < 0:
+        raise ValueError(f"batch_size must be non-negative, got {batch_size}")
     bs = block_sizes.to(torch.int32).contiguous()
     if bs.ndim == 1:
         N_blk = bs.shape[0]
@@ -235,8 +409,14 @@ def block_sizes_to_valid_bits(
     else:
         raise ValueError(f"block_sizes must be 1D [N_blk] or 2D [B, N_blk], got {tuple(bs.shape)}")
 
-    if bs.device.type == "musa" and (meta := load_meta_lib()) is not None:
-        num_sub64 = N_blk * (block_size // 64)
+    num_sub64 = N_blk * (block_size // 64)
+    if (
+        bs.device.type == "musa"
+        and batch_size <= _INT32_MAX
+        and N_blk <= _INT32_MAX
+        and batch_size * num_sub64 <= _INT32_MAX
+        and (meta := load_meta_lib()) is not None
+    ):
         bits = torch.empty((batch_size, num_sub64, 2), device=bs.device, dtype=torch.int32)
         rc = meta.bsa_block_sizes_to_bits(
             _ptr(bs),
@@ -257,6 +437,19 @@ def block_sizes_to_valid_bits(
     return _pack_valid_bits_torch(valid)
 
 
+def _can_use_native_meta_scan(dev, bh: int, n_q: int, n_kv: int) -> bool:
+    """Return True iff bsa_meta.mu's two-level scan (<= 262,144 items) can safely handle this mask."""
+    total_q = bh * n_q
+    total_k = bh * n_kv
+    return (
+        _device_type(dev) == "musa"
+        and max(total_q, total_k) <= _META_SCAN_MAX_ITEMS
+        and bh <= _INT32_MAX
+        and n_q <= _INT32_MAX
+        and n_kv <= _INT32_MAX
+    )
+
+
 @torch.no_grad()
 def build_csr_from_mask(
     block_mask: torch.Tensor,
@@ -264,18 +457,24 @@ def build_csr_from_mask(
     sort_work_order: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Build forward CSR (`q2k_indptr`, `q2k_indices`, optional `q_work_order`) from bool `[B, H, N_q, N_kv]`."""
+    if block_mask.ndim != 4:
+        raise ValueError(f"block_mask must be 4D [B, H, N_q, N_kv], got {tuple(block_mask.shape)}")
     B, H, N_q, N_kv = block_mask.shape
     BH = B * H
+    total_q = BH * N_q
+    total_k = BH * N_kv
     dev = block_mask.device
 
-    if dev.type == "musa" and (meta := load_meta_lib()) is not None:
+    # Native bsa_meta.mu uses a two-level Blelloch scan capped at 512 * 512 = 262,144 items;
+    # fall back cleanly to PyTorch when exceeded or outside int32 limits.
+    if _can_use_native_meta_scan(dev, BH, N_q, N_kv) and (meta := load_meta_lib()) is not None:
         sel_u8 = block_mask.to(torch.uint8).contiguous()
-        q_cnt = torch.empty(BH * N_q, device=dev, dtype=torch.int32)
-        k_cnt = torch.empty(BH * N_kv, device=dev, dtype=torch.int32)
-        q_indptr = torch.empty(BH * N_q + 1, device=dev, dtype=torch.int32)
-        k_indptr = torch.empty(BH * N_kv + 1, device=dev, dtype=torch.int32)
-        q_ord = torch.empty(BH * N_q, device=dev, dtype=torch.int32) if sort_work_order else None
-        scratch_len = max(4096 + 2 * BH + 16, 2 * ((max(BH * N_q, BH * N_kv) + 511) // 512) + 4)
+        q_cnt = torch.empty(total_q, device=dev, dtype=torch.int32)
+        k_cnt = torch.empty(total_k, device=dev, dtype=torch.int32)
+        q_indptr = torch.empty(total_q + 1, device=dev, dtype=torch.int32)
+        k_indptr = torch.empty(total_k + 1, device=dev, dtype=torch.int32)
+        q_ord = torch.empty(total_q, device=dev, dtype=torch.int32) if sort_work_order else None
+        scratch_len = max(4096 + 2 * BH + 16, 2 * ((max(total_q, total_k) + 511) // 512) + 4)
         scratch = torch.empty(scratch_len, device=dev, dtype=torch.int32)
         stream = _stream_ptr(sel_u8)
         rc = meta.bsa_mask_count_and_scan(
@@ -312,10 +511,14 @@ def build_csr_from_mask(
                 raise RuntimeError(f"bsa_mask_fill_csr_csc failed: musaError={rc}")
         return q_indptr, q_indices, q_ord
 
-    mask_2d = block_mask.bool().reshape(BH * N_q, N_kv)
-    counts = mask_2d.sum(dim=-1, dtype=torch.int32)
-    q_indptr = torch.zeros(BH * N_q + 1, device=dev, dtype=torch.int32)
-    q_indptr[1:] = counts.cumsum(0, dtype=torch.int32)
+    mask_2d = block_mask.bool().reshape(total_q, N_kv)
+    counts = mask_2d.sum(dim=-1, dtype=torch.int64)
+    q_indptr_i64 = torch.zeros(total_q + 1, device=dev, dtype=torch.int64)
+    if total_q > 0:
+        q_indptr_i64[1:] = counts.cumsum(0, dtype=torch.int64)
+    nnz = int(q_indptr_i64[-1].item())
+    _check_int32("csr nnz", nnz)
+    q_indptr = q_indptr_i64.to(torch.int32)
     nz = mask_2d.nonzero(as_tuple=False)
     q_indices = nz[:, 1].to(torch.int32).contiguous() if nz.numel() else torch.zeros(1, device=dev, dtype=torch.int32)
     q_ord = counts.argsort(descending=True, stable=True).to(torch.int32) if sort_work_order else None
@@ -353,16 +556,18 @@ def _routing_to_block_mask(
     if q2k_block_index is not None:
         idx = q2k_block_index.to(device=device, dtype=torch.int64)
         max_sel = idx.shape[-1]
-        if max_sel == 0:
+        if max_sel == 0 or N_kv == 0:
             return mask
         valid_slot = (idx >= 0) & (idx < N_kv)
         if q2k_block_num is not None:
             cnt = q2k_block_num.to(device=device, dtype=torch.int64).unsqueeze(-1)
             slot_pos = torch.arange(max_sel, device=device, dtype=torch.int64)
             valid_slot = valid_slot & (slot_pos < cnt)
-        safe_idx = idx.clamp(0, max(0, N_kv - 1))
-        mask.scatter_(-1, safe_idx, valid_slot)
-        return mask
+        safe_idx = idx.clamp(0, N_kv - 1)
+        # Scatter-OR via scatter_add so padding/invalid slots never overwrite a valid slot at index 0.
+        counts = torch.zeros((B, H_q, N_q, N_kv), device=device, dtype=torch.int32)
+        counts.scatter_add_(-1, safe_idx, valid_slot.to(torch.int32))
+        return counts > 0
     raise ValueError("Provide one of: q2k_block_index, (q2k_indptr, q2k_indices), or block_mask")
 
 
@@ -498,6 +703,7 @@ def block_sparse_attention(
     return_lse: bool = False,
     return_lse_log2: bool = False,
     force_reference: bool = False,
+    validate_values: bool = True,
 ):
     """Forward-only Block-Sparse Attention for MP31 inference (with CPU reference fallback).
 
@@ -511,25 +717,35 @@ def block_sparse_attention(
         block_size: ``64``, ``128``, or ``(block_m, block_n)`` in ``{(64,64), (128,128), (128,64)}``.
         return_lse: Return ``(out, lse)`` where ``lse`` is natural-log FP32 ``[B, H_q, S_q]``.
         return_lse_log2: Return ``(out, lse_log2)``.
+        validate_values: Validate CSR monotonicity/endpoints, ``q2k_block_num <= max_sel``, and
+            ``q_work_order`` bounds before launch (default ``True``).
     """
-    bm, bn = parse_block_size(block_size)
+    bm, bn = validate_block_size(block_size)
     is_5d = q.ndim == 5
     orig_q_shape = q.shape
     if is_5d:
+        if k.ndim != 5 or v.ndim != 5:
+            raise ValueError(
+                f"5D Q requires 5D K and V; got Q.ndim={q.ndim}, K.ndim={k.ndim}, V.ndim={v.ndim}"
+            )
         B, H_q, N_q_in, T_q, D = q.shape
         if T_q != bm:
             raise ValueError(f"5D Q block dim {T_q} != block_m {bm}")
+        if k.shape[3] != bn or v.shape[3] != bn:
+            raise ValueError(
+                f"5D K/V block dim ({k.shape[3]}, {v.shape[3]}) != block_n {bn}"
+            )
         q = q.reshape(B, H_q, N_q_in * T_q, D)
         k = k.reshape(k.shape[0], k.shape[1], k.shape[2] * k.shape[3], k.shape[4])
         v = v.reshape(v.shape[0], v.shape[1], v.shape[2] * v.shape[3], v.shape[4])
-    B, H_q, S_q, D = q.shape
-    _, H_kv, S_kv, Dk = k.shape
-    if D != 128 or Dk != 128 or v.shape != k.shape:
+    elif q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError(
-            f"Expected D=128 and matching K/V shapes; got Q={tuple(q.shape)}, K={tuple(k.shape)}, V={tuple(v.shape)}"
+            f"Expected 4D or 5D Q/K/V; got Q.ndim={q.ndim}, K.ndim={k.ndim}, V.ndim={v.ndim}"
         )
-    if H_q % H_kv != 0:
-        raise ValueError(f"H_q ({H_q}) must be divisible by H_kv ({H_kv})")
+    B, H_q, S_q, D = q.shape
+    _, H_kv, S_kv, _ = k.shape
+    N_q = (S_q + bm - 1) // bm if S_q > 0 else 0
+    N_kv = (S_kv + bn - 1) // bn if S_kv > 0 else 0
 
     if softmax_scale is None:
         softmax_scale = D ** -0.5
@@ -539,6 +755,28 @@ def block_sparse_attention(
         kv_valid_bits = block_sizes_to_valid_bits(kv_bs, B, bn)[:, : ((S_kv + 63) // 64), :].contiguous()
     if q_block_sizes is not None and q_valid_bits is None:
         q_valid_bits = block_sizes_to_valid_bits(q_block_sizes, B, bm)[:, : ((S_q + 63) // 64), :].contiguous()
+
+    _validate_bsa_inputs(
+        q,
+        k,
+        v,
+        B=B,
+        H_q=H_q,
+        H_kv=H_kv,
+        S_q=S_q,
+        S_kv=S_kv,
+        N_q=N_q,
+        N_kv=N_kv,
+        q2k_block_index=q2k_block_index,
+        q2k_block_num=q2k_block_num,
+        q2k_indptr=q2k_indptr,
+        q2k_indices=q2k_indices,
+        block_mask=block_mask,
+        q_valid_bits=q_valid_bits,
+        kv_valid_bits=kv_valid_bits,
+        q_work_order=q_work_order,
+        validate_values=validate_values,
+    )
 
     def _finish(result):
         if not is_5d:
@@ -572,6 +810,14 @@ def block_sparse_attention(
 
     if not _is_mp31_device(q.device):
         raise RuntimeError(f"bsa_mp31 requires MP31 MUSA device (got {q.device})")
+
+    dtype_id = _dtype_id(q.dtype)
+    if B == 0 or S_q == 0 or S_kv == 0:
+        out = torch.zeros_like(q)
+        lse = torch.full((B, H_q, S_q), float("-inf"), device=q.device, dtype=torch.float32)
+        if return_lse_log2 or return_lse:
+            return _finish((out, lse))
+        return _finish(out)
 
     # 2. Optional external pre-installed bsa_mp31 module (preferred when env var set, or fallback).
     prefer_ext = os.environ.get("BSA_MP31_PREFER_EXTERNAL") == "1"
@@ -622,10 +868,12 @@ def block_sparse_attention(
     else:
         raise ValueError("Provide one of: q2k_block_index, (q2k_indptr, q2k_indices), or block_mask")
 
-    dtype_id = _dtype_id(q.dtype)
     q_c = q.contiguous()
     k_c = k.contiguous()
     v_c = v.contiguous()
+    q_work_order_c = q_work_order.to(torch.int32).contiguous() if q_work_order is not None else None
+    q_valid_bits_c = q_valid_bits.to(torch.int32).contiguous() if q_valid_bits is not None else None
+    kv_valid_bits_c = kv_valid_bits.to(torch.int32).contiguous() if kv_valid_bits is not None else None
     out = torch.empty_like(q_c)
     lse = torch.empty((B, H_q, S_q), device=q.device, dtype=torch.float32)
     lse_log2 = torch.empty((B, H_q, S_q), device=q.device, dtype=torch.float32) if return_lse_log2 else None
@@ -641,9 +889,9 @@ def block_sparse_attention(
         _ptr(q2k_indptr),
         _ptr(q2k_num),
         ctypes.c_int32(q2k_max_sel),
-        _ptr(q_work_order),
-        _ptr(q_valid_bits),
-        _ptr(kv_valid_bits),
+        _ptr(q_work_order_c),
+        _ptr(q_valid_bits_c),
+        _ptr(kv_valid_bits_c),
         ctypes.c_int32(B),
         ctypes.c_int32(H_q),
         ctypes.c_int32(H_kv),
@@ -682,4 +930,5 @@ __all__ = [
     "pack_valid_bits",
     "parse_block_size",
     "reference_block_sparse_attention",
+    "validate_block_size",
 ]

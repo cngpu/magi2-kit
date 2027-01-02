@@ -11,4 +11,5 @@ sage: true
 sparse_attn: bsa
 sparse_keep_ratio: 0.25
 sparse_dense_steps: [2, 2]
+token_chunk_size: 32768
 decode_headroom_gib: 32

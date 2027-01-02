@@ -66,6 +66,48 @@ def _stage_frames_to_cpu(frames, max_gpu_cat_bytes: int):
     return type(frames)(staged)
 
 
+def _make_decode_wrapper(orig, fn_sig, max_chunk: int):
+    fn_params = fn_sig.parameters
+
+    def wrapped(*args, **kwargs):
+        bound = None
+        try:
+            bound = fn_sig.bind_partial(*args, **kwargs)
+        except TypeError:
+            bound = None
+        if bound is not None:
+            bound.apply_defaults()
+            for key in ("first_chunk_size", "step_size"):
+                if key in fn_params and key in bound.arguments:
+                    v = bound.arguments[key]
+                    if isinstance(v, int) and not isinstance(v, bool) and v > max_chunk:
+                        bound.arguments[key] = max_chunk
+            return orig(*bound.args, **bound.kwargs)
+        kwargs = dict(kwargs)
+        for key in ("first_chunk_size", "step_size"):
+            if key in kwargs:
+                v = kwargs[key]
+                if isinstance(v, int) and not isinstance(v, bool) and v > max_chunk:
+                    kwargs[key] = max_chunk
+        return orig(*args, **kwargs)
+
+    return wrapped
+
+
+def _make_collect_wrapper(orig, max_gpu_cat_bytes: int):
+    def wrapped(*args, **kwargs):
+        if args and isinstance(args[0], (list, tuple)):
+            args = (_stage_frames_to_cpu(args[0], max_gpu_cat_bytes), *args[1:])
+        elif "frames" in kwargs and isinstance(kwargs["frames"], (list, tuple)):
+            kwargs = {
+                **kwargs,
+                "frames": _stage_frames_to_cpu(kwargs["frames"], max_gpu_cat_bytes),
+            }
+        return orig(*args, **kwargs)
+
+    return wrapped
+
+
 @contextmanager
 def musa_turbovae_guard(
     runner,
@@ -108,52 +150,20 @@ def musa_turbovae_guard(
                 if sig is not None and (
                     "first_chunk_size" in sig.parameters or "step_size" in sig.parameters
                 ):
-                    params = sig.parameters
-
-                    def _make_decode_wrapper(orig, fn_params):
-                        def wrapped(*args, **kwargs):
-                            bound = None
-                            try:
-                                bound = sig.bind_partial(*args, **kwargs)
-                            except TypeError:
-                                bound = None
-                            if bound is not None:
-                                bound.apply_defaults()
-                                for key in ("first_chunk_size", "step_size"):
-                                    if key in fn_params and key in bound.arguments:
-                                        v = bound.arguments[key]
-                                        if isinstance(v, int) and not isinstance(v, bool) and v > max_chunk:
-                                            bound.arguments[key] = max_chunk
-                                return orig(*bound.args, **bound.kwargs)
-                            for key in ("first_chunk_size", "step_size"):
-                                if key in kwargs:
-                                    v = kwargs[key]
-                                    if isinstance(v, int) and not isinstance(v, bool) and v > max_chunk:
-                                        kwargs[key] = max_chunk
-                            return orig(*args, **kwargs)
-
-                        return wrapped
-
-                    stack.enter_context(patch.object(obj, "decode", _make_decode_wrapper(decode_fn, params)))
+                    stack.enter_context(
+                        patch.object(obj, "decode", _make_decode_wrapper(decode_fn, sig, max_chunk))
+                    )
 
             # 3. Guard _collect_frames against >max_gpu_cat_bytes GPU torch.cat.
             collect_fn = getattr(obj, "_collect_frames", None)
             if callable(collect_fn):
-
-                def _make_collect_wrapper(orig):
-                    def wrapped(*args, **kwargs):
-                        if args and isinstance(args[0], (list, tuple)):
-                            args = (_stage_frames_to_cpu(args[0], max_gpu_cat_bytes), *args[1:])
-                        elif "frames" in kwargs and isinstance(kwargs["frames"], (list, tuple)):
-                            kwargs = {
-                                **kwargs,
-                                "frames": _stage_frames_to_cpu(kwargs["frames"], max_gpu_cat_bytes),
-                            }
-                        return orig(*args, **kwargs)
-
-                    return wrapped
-
-                stack.enter_context(patch.object(obj, "_collect_frames", _make_collect_wrapper(collect_fn)))
+                stack.enter_context(
+                    patch.object(
+                        obj,
+                        "_collect_frames",
+                        _make_collect_wrapper(collect_fn, max_gpu_cat_bytes),
+                    )
+                )
         yield
 
 

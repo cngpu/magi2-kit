@@ -24,6 +24,7 @@ magi2_kit = [
     "profiles/*.yaml",
     "eval/README.md",
     "kernels/musa_mp31/*.mu",
+    "kernels/bsa_mp31/NOTICE",
     "kernels/bsa_mp31/csrc/*.mu",
     "kernels/bsa_mp31/csrc/*.muh",
     "serve/index.html",

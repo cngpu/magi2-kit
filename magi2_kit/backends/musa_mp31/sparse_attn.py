@@ -1,10 +1,14 @@
 """MAGI-2 Dynamic Block-Sparse Attention (BSA) with exact sink folding and chunked top-k routing.
 
 Designed for MTT S5000 (``mp_31``) 20s-30s ultra-long video inference (up to ``S ~ 700,000`` tokens):
-  - Memory-safe chunked Q-block top-k routing: caps routing score scratch to ``<= 64 MiB`` instead of
-    materializing the full ``[H_q, N_q, N_k]`` score matrix (which would take ``1.8+ GiB`` at 30s).
-  - Multimodal & local window protection: always preserves local neighborhood blocks plus head/tail
-    boundary blocks (text, audio, and reference/first-frame conditioning segments).
+  - Memory-safe chunked Q-block top-k routing: bounds the per-chunk FP32 block-score tensor
+    ``[B, H_q, chunk, N_k]`` to ``<= max_score_chunk_bytes`` (default 32 MiB, <= 64 MiB), keeping
+    transient score + top-k working memory well under 100 MiB instead of materializing the full
+    ``[H_q, N_q, N_k]`` matrix (``1.8+ GiB`` at 30s).
+  - Multimodal & local window protection: maps upstream ``Magi2OfficialSequence.segment_lengths``
+    to exact KV block indices covering all non-generated-video segments (audio, text, and
+    references) plus head video and local neighborhood blocks; falls back to head/tail boundary
+    blocks when segment metadata is unavailable.
   - Exact attention sink folding via natural-log FP32 LSE from ``bsa_mp31``:
     ``out.mul_(torch.sigmoid(lse - sinks).to(out.dtype).unsqueeze(-1))``.
   - Step-scheduled RainFusion-style hybrid dispatch: dense (FA3 or SageAttention) on boundary steps,
@@ -16,7 +20,7 @@ from __future__ import annotations
 import math
 import warnings
 from contextlib import ExitStack, contextmanager
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import torch
@@ -31,24 +35,86 @@ from ...integrations.lightx2v.sparse import (
 )
 from ...kernels.bsa_mp31 import block_sparse_attention, bsa_available, parse_block_size
 
+_PROTECTED_MULTIMODAL_SENTINEL = 2e9
 _PROTECTED_SENTINEL = 1e9
 _SCORE_CLAMP = 1e8
 
 _WARNED_UNAVAILABLE = False
 
 
+def _extract_segment_lengths(obj) -> Optional[Tuple[int, ...]]:
+    """Extract non-negative ``segment_lengths`` tuple from a ``Magi2PreInfer.infer`` return value."""
+    if obj is None:
+        return None
+    segs = getattr(obj, "segment_lengths", None)
+    if segs is None:
+        for attr in ("seq", "sequence"):
+            nested = getattr(obj, attr, None)
+            if nested is not None:
+                segs = getattr(nested, "segment_lengths", None)
+                if segs is not None:
+                    break
+    if segs is None and isinstance(obj, (tuple, list)):
+        for item in obj:
+            found = _extract_segment_lengths(item)
+            if found is not None:
+                return found
+        return None
+    if segs is None:
+        return None
+    try:
+        out = tuple(int(x) for x in segs)
+    except (TypeError, ValueError):
+        return None
+    if not out or any(x < 0 for x in out):
+        return None
+    return out
+
+
+def protected_kv_blocks_from_segments(
+    segment_lengths: Sequence[int],
+    n_k: int,
+    block_n: int,
+    *,
+    protected_head_blocks: int = 4,
+) -> list[int]:
+    """Map upstream ``Magi2OfficialSequence.segment_lengths`` to protected global KV block indices.
+
+    Upstream packs global tokens as:
+        ``generated video (V) | generated audio (A) | text (L) | ref audios/images/videos | padding``
+    with ``segment_lengths = (V, A, L, *ref_sizes)`` and ``valid = sum(segment_lengths)``.
+    Every KV block overlapping ``[V, valid)`` is protected, together with up to
+    ``protected_head_blocks`` leading generated-video blocks.
+    """
+    if n_k <= 0 or block_n <= 0 or not segment_lengths:
+        return []
+    segs = [int(x) for x in segment_lengths]
+    if any(x < 0 for x in segs):
+        raise ValueError(f"segment_lengths must be non-negative, got {tuple(segs)}")
+    protected = set(range(min(max(0, int(protected_head_blocks)), n_k)))
+    video_tokens = segs[0]
+    total_valid = sum(segs)
+    if total_valid > video_tokens and video_tokens < n_k * block_n:
+        start_blk = max(0, video_tokens // block_n)
+        end_blk = min(n_k, (total_valid + block_n - 1) // block_n)
+        protected.update(range(start_blk, end_blk))
+    return sorted(protected)
+
+
 class SparseStepState:
-    """Tracks denoising step index & total steps cleanly across requests and progressive stages."""
+    """Tracks denoising step index, total steps, and multimodal segment lengths across requests."""
 
     def __init__(self):
         self.current_step: Optional[int] = None
         self.total_steps: Optional[int] = None
         self.stage: str = "main"
+        self.segment_lengths: Optional[Tuple[int, ...]] = None
 
     def reset(self) -> None:
         self.current_step = None
         self.total_steps = None
         self.stage = "main"
+        self.segment_lengths = None
 
     def begin_denoise(self, total_steps: Optional[int] = None, *, stage: str = "main") -> None:
         self.current_step = None
@@ -59,6 +125,15 @@ class SparseStepState:
         self.current_step = int(step_idx)
         if total_steps is not None and int(total_steps) > 0:
             self.total_steps = int(total_steps)
+
+    def set_segment_lengths(self, segment_lengths: Optional[Sequence[int]]) -> None:
+        if segment_lengths is None:
+            self.segment_lengths = None
+            return
+        segs = tuple(int(x) for x in segment_lengths)
+        if not segs or any(x < 0 for x in segs):
+            raise ValueError(f"segment_lengths must be a non-empty sequence of non-negative ints, got {segs}")
+        self.segment_lengths = segs
 
     def should_use_sparse(self, config: SparseAttnConfig) -> bool:
         if not config.enabled:
@@ -79,12 +154,17 @@ class SparseStepState:
         return first <= self.current_step < (total - last)
 
     @contextmanager
-    def observe(self, runner_cls, scheduler_cls):
-        """Observe LightX2V ``Magi2Runner`` + ``Magi2EulerScheduler`` step lifecycle safely."""
+    def observe(self, runner_cls, scheduler_cls, pre_infer_cls=None):
+        """Observe LightX2V ``Magi2Runner``, ``Magi2EulerScheduler``, and optional ``Magi2PreInfer``."""
         state = self
 
         def _infer_total_steps(runner, scheduler=None) -> Optional[int]:
             if scheduler is not None:
+                # Upstream Magi2EulerScheduler updates per-request step count in `num_steps`
+                # while keeping the initial default in `infer_steps`.
+                n_num = getattr(scheduler, "num_steps", None)
+                if isinstance(n_num, int) and not isinstance(n_num, bool) and n_num > 0:
+                    return n_num
                 timesteps = getattr(scheduler, "timesteps", None)
                 if timesteps is not None:
                     try:
@@ -94,16 +174,18 @@ class SparseStepState:
                     except TypeError:
                         pass
                 n_sched = getattr(scheduler, "infer_steps", None)
-                if isinstance(n_sched, int) and n_sched > 0:
+                if isinstance(n_sched, int) and not isinstance(n_sched, bool) and n_sched > 0:
                     return n_sched
             if runner is not None:
                 info = getattr(runner, "input_info", None)
                 n_info = getattr(info, "infer_steps", None)
-                if isinstance(n_info, int) and n_info > 0:
+                if isinstance(n_info, int) and not isinstance(n_info, bool) and n_info > 0:
                     return n_info
                 cfg = getattr(runner, "config", None)
-                if isinstance(cfg, dict) and isinstance(cfg.get("infer_steps"), int):
-                    return int(cfg["infer_steps"])
+                if isinstance(cfg, dict):
+                    n_cfg = cfg.get("infer_steps")
+                    if isinstance(n_cfg, int) and not isinstance(n_cfg, bool) and n_cfg > 0:
+                        return n_cfg
             return None
 
         with ExitStack() as stack:
@@ -147,6 +229,22 @@ class SparseStepState:
                     return orig_prepare(instance, step_idx, *args, **kwargs)
 
                 stack.enter_context(patch.object(scheduler_cls, "prepare_step", wrapped_prepare))
+
+            if pre_infer_cls is not None and hasattr(pre_infer_cls, "infer"):
+                orig_pre_infer = pre_infer_cls.infer
+
+                def wrapped_pre_infer(instance, *args, **kwargs):
+                    segs = _extract_segment_lengths(kwargs.get("seq"))
+                    if segs is None:
+                        segs = _extract_segment_lengths(args)
+                    result = orig_pre_infer(instance, *args, **kwargs)
+                    if segs is None:
+                        segs = _extract_segment_lengths(result)
+                    if segs is not None:
+                        state.set_segment_lengths(segs)
+                    return result
+
+                stack.enter_context(patch.object(pre_infer_cls, "infer", wrapped_pre_infer))
 
             stack.callback(state.reset)
             yield state
@@ -210,14 +308,19 @@ def build_topk_routing(
     local_window_blocks: int = 4,
     protected_head_blocks: int = 4,
     protected_tail_blocks: int = 4,
+    segment_lengths: Optional[Sequence[int]] = None,
     q_chunk_blocks: int = 256,
     max_score_chunk_bytes: int = _DEFAULT_MAX_SCORE_CHUNK_BYTES,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Chunked, memory-bounded Q-block top-k routing with multimodal & local protection.
 
     Guarantees:
-      - Peak block-score scratch <= ``max_score_chunk_bytes`` (default 64 MiB), safe for 30s (S=680K).
-      - All head, tail, and local-window KV blocks are unconditionally selected.
+      - Per-chunk FP32 block-score tensor ``[B, H_q, chunk, N_k]`` <= ``max_score_chunk_bytes``
+        (default 32 MiB, <= 64 MiB), keeping transient score + top-k scratch well under 100 MiB at 30s.
+      - When ``segment_lengths`` is provided, 100% of non-generated-video KV blocks (audio, text,
+        and reference conditioning) plus leading head video blocks and local window blocks are
+        unconditionally preserved (never truncated).
+      - When ``segment_lengths`` is omitted, head, tail, and local-window KV blocks are preserved.
       - Strictly unique, ascending-sorted int32 KV block indices per ``(b, h, qb)``.
       - Zero INT32 overflow (all offset/span arithmetic uses ``int64``).
     """
@@ -233,11 +336,26 @@ def build_topk_routing(
             torch.zeros((B, H_q, N_q), device=dev, dtype=torch.int32),
         )
 
-    head_n = min(max(0, protected_head_blocks), N_k)
-    tail_n = min(max(0, protected_tail_blocks), N_k)
     local_w = max(0, local_window_blocks)
     overlap_span = max(1, (bm + bn - 1) // bn)
-    max_protected = min(N_k, head_n + tail_n + overlap_span + 2 * local_w)
+    local_budget = overlap_span + 2 * local_w
+
+    protected_idx: Optional[torch.Tensor] = None
+    head_n = 0
+    tail_n = 0
+    if segment_lengths is not None and len(segment_lengths) > 0:
+        protected_blocks = protected_kv_blocks_from_segments(
+            segment_lengths, N_k, bn, protected_head_blocks=protected_head_blocks
+        )
+        n_protected = len(protected_blocks)
+        if n_protected > 0:
+            protected_idx = torch.tensor(protected_blocks, device=dev, dtype=torch.int64)
+        max_protected = min(N_k, n_protected + local_budget)
+    else:
+        head_n = min(max(0, protected_head_blocks), N_k)
+        tail_n = min(max(0, protected_tail_blocks), N_k)
+        max_protected = min(N_k, head_n + tail_n + local_budget)
+
     k_sel = max(1, min(N_k, max(int(math.ceil(N_k * keep_ratio)), max_protected)))
 
     if k_sel >= N_k:
@@ -272,12 +390,6 @@ def build_topk_routing(
         torch.nan_to_num_(scores, nan=-_SCORE_CLAMP, posinf=_SCORE_CLAMP, neginf=-_SCORE_CLAMP)
         scores.clamp_(-_SCORE_CLAMP, _SCORE_CLAMP)
 
-        # Force-protect head & tail multimodal boundary blocks.
-        if head_n > 0:
-            scores[:, :, :, :head_n] = _PROTECTED_SENTINEL
-        if tail_n > 0:
-            scores[:, :, :, tail_start:] = _PROTECTED_SENTINEL
-
         # Force-protect local diagonal neighborhood blocks using int64 token spans.
         q_ids = torch.arange(q0, q1, device=dev, dtype=torch.int64)
         tok_lo = q_ids * bm
@@ -288,6 +400,15 @@ def build_topk_routing(
         loc_hi = (tok_hi // bn + local_w).clamp_max(N_k - 1)[:, None]  # [c, 1]
         local_mask = (k_arange >= loc_lo) & (k_arange <= loc_hi)  # [c, N_k] bool
         scores.masked_fill_(local_mask[None, None, :, :], _PROTECTED_SENTINEL)
+
+        # Force-protect exact multimodal segments (when available) or head/tail boundary blocks.
+        if protected_idx is not None:
+            scores[:, :, :, protected_idx] = _PROTECTED_MULTIMODAL_SENTINEL
+        else:
+            if head_n > 0:
+                scores[:, :, :, :head_n] = _PROTECTED_SENTINEL
+            if tail_n > 0:
+                scores[:, :, :, tail_start:] = _PROTECTED_SENTINEL
 
         top_idx = torch.topk(scores, k=k_sel, dim=-1, largest=True, sorted=False).indices
         top_idx = top_idx.sort(dim=-1).values.to(torch.int32)
@@ -328,6 +449,7 @@ def bsa_attention(
     *,
     config: Optional[SparseAttnConfig] = None,
     step_state: Optional[SparseStepState] = None,
+    segment_lengths: Optional[Sequence[int]] = None,
     bsa_fn=None,
 ) -> Optional[torch.Tensor]:
     """MAGI-2 ``_flash_with_sinks`` drop-in adapter backed by MP31 BSA (or CPU reference).
@@ -392,6 +514,15 @@ def bsa_attention(
     k_bhsd = k[:used].transpose(0, 1).unsqueeze(0).contiguous()
     v_bhsd = v[:used].transpose(0, 1).unsqueeze(0).contiguous()
 
+    effective_segments = segment_lengths
+    if effective_segments is None and step_state is not None and step_state.segment_lengths is not None:
+        seg_total = sum(step_state.segment_lengths)
+        if 0 < int(used_tokens) <= len(q):
+            if seg_total == used:
+                effective_segments = step_state.segment_lengths
+        elif 0 < seg_total <= used:
+            effective_segments = step_state.segment_lengths
+
     if cfg.is_full or used <= cfg.min_tokens_for_sparse:
         q2k_idx, q2k_num = build_full_routing(1, H_q, N_q, N_k, q.device)
     else:
@@ -404,6 +535,7 @@ def bsa_attention(
             local_window_blocks=cfg.local_window_blocks,
             protected_head_blocks=cfg.protected_head_blocks,
             protected_tail_blocks=cfg.protected_tail_blocks,
+            segment_lengths=effective_segments,
             q_chunk_blocks=cfg.q_chunk_blocks,
             max_score_chunk_bytes=cfg.max_score_chunk_bytes,
         )
@@ -445,4 +577,5 @@ __all__ = [
     "fold_attention_sinks_",
     "normalize_sparse_mode",
     "parse_dense_steps",
+    "protected_kv_blocks_from_segments",
 ]

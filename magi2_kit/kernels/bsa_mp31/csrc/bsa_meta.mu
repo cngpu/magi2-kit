@@ -1,29 +1,8 @@
 #include <musa_runtime.h>
-#include <musa_bf16.h>
-#include <musa_fp16.h>
 #include <stdint.h>
 #include <stddef.h>
 
 namespace {
-
-static __device__ __forceinline__ float load_elem_f32(const void* ptr, int64_t idx, int dtype) {
-    if (dtype == 0) {
-        uint16_t bits = reinterpret_cast<const uint16_t*>(ptr)[idx];
-        return __uint_as_float(static_cast<uint32_t>(bits) << 16);
-    } else {
-        return __half2float(reinterpret_cast<const __half*>(ptr)[idx]);
-    }
-}
-
-static __device__ __forceinline__ uint16_t f32_to_bf16_rn(float x) {
-    __mt_bfloat16 b = __float2bfloat16(x);
-    return *reinterpret_cast<const uint16_t*>(&b);
-}
-
-static __device__ __forceinline__ uint16_t f32_to_fp16_rn(float x) {
-    __half h = __float2half(x);
-    return *reinterpret_cast<const uint16_t*>(&h);
-}
 
 // -----------------------------------------------------------------------------
 // 1. Pack bool [B, S] -> uint32 [B, ceil(S/64), 2]
@@ -871,111 +850,6 @@ static void launch_hybrid_work_order(
     hybrid_sort_normal_per_head_kernel<<<BH, 256, 0, stream>>>(counts, head_base, work_order, BH, N);
 }
 
-// 9. Vectorized BWD preprocess: delta[b, h, s] = sum_d(out * dout) in FP32
-//    1 warp (32 lanes) per row (D=128 -> 4 elements/lane via 64-bit uint2 loads!)
-// -----------------------------------------------------------------------------
-__global__ void bwd_preprocess_delta_d128_kernel(
-    const void* __restrict__ out,
-    const void* __restrict__ dout,
-    float* __restrict__ delta,
-    const uint32_t* __restrict__ q_valid_bits,
-    int B, int H, int S_q, int num_sub_q, int dtype
-) {
-    int warp_global = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    int total_rows = B * H * S_q;
-    if (warp_global >= total_rows) return;
-
-    int s = warp_global % S_q;
-    int bh = warp_global / S_q;
-    int b = bh / H;
-
-    bool valid = true;
-    if (q_valid_bits != nullptr) {
-        int sub = s >> 6;
-        int bit = s & 63;
-        uint32_t word = q_valid_bits[((int64_t)b * num_sub_q + sub) * 2 + (bit >> 5)];
-        valid = ((word >> (bit & 31)) & 1u) != 0;
-    }
-
-    float acc = 0.0f;
-    if (valid) {
-        int64_t row_off_u2 = (int64_t)warp_global * 32 + lane;  // 32 * uint2 = 128 * 16-bit
-        uint2 o_u2 = reinterpret_cast<const uint2*>(out)[row_off_u2];
-        uint2 d_u2 = reinterpret_cast<const uint2*>(dout)[row_off_u2];
-        if (dtype == 0) {
-            float o0 = __uint_as_float((o_u2.x & 0xFFFFu) << 16);
-            float o1 = __uint_as_float(o_u2.x & 0xFFFF0000u);
-            float o2 = __uint_as_float((o_u2.y & 0xFFFFu) << 16);
-            float o3 = __uint_as_float(o_u2.y & 0xFFFF0000u);
-            float d0 = __uint_as_float((d_u2.x & 0xFFFFu) << 16);
-            float d1 = __uint_as_float(d_u2.x & 0xFFFF0000u);
-            float d2 = __uint_as_float((d_u2.y & 0xFFFFu) << 16);
-            float d3 = __uint_as_float(d_u2.y & 0xFFFF0000u);
-            acc = o0 * d0 + o1 * d1 + o2 * d2 + o3 * d3;
-        } else {
-            const __half* oh = reinterpret_cast<const __half*>(&o_u2);
-            const __half* dh = reinterpret_cast<const __half*>(&d_u2);
-            acc = __half2float(oh[0]) * __half2float(dh[0])
-                + __half2float(oh[1]) * __half2float(dh[1])
-                + __half2float(oh[2]) * __half2float(dh[2])
-                + __half2float(oh[3]) * __half2float(dh[3]);
-        }
-        for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
-        }
-    }
-    if (lane == 0) {
-        delta[warp_global] = acc;
-    }
-}
-
-// -----------------------------------------------------------------------------
-// 10. Vectorized dQ FP32 -> BF16/FP16 cast (with optional q_valid_bits zeroing)
-// -----------------------------------------------------------------------------
-__global__ void dq_fp32_to_out_d128_kernel(
-    const float4* __restrict__ dq_fp32,  // [B*H*S_q, 32] of float4
-    uint2* __restrict__ dq_out,          // [B*H*S_q, 32] of uint2 (4x 16-bit)
-    const uint32_t* __restrict__ q_valid_bits,
-    int B, int H, int S_q, int num_sub_q, int dtype
-) {
-    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t total_vec = (int64_t)B * H * S_q * 32;
-    if (idx >= total_vec) return;
-
-    bool valid = true;
-    if (q_valid_bits != nullptr) {
-        int64_t row = idx >> 5;
-        int s = static_cast<int>(row % S_q);
-        int b = static_cast<int>((row / S_q) / H);
-        int sub = s >> 6;
-        int bit = s & 63;
-        uint32_t word = q_valid_bits[((int64_t)b * num_sub_q + sub) * 2 + (bit >> 5)];
-        valid = ((word >> (bit & 31)) & 1u) != 0;
-    }
-
-    uint2 out_u2 = make_uint2(0u, 0u);
-    if (valid) {
-        float4 v = dq_fp32[idx];
-        if (dtype == 0) {
-            uint16_t b0 = f32_to_bf16_rn(v.x);
-            uint16_t b1 = f32_to_bf16_rn(v.y);
-            uint16_t b2 = f32_to_bf16_rn(v.z);
-            uint16_t b3 = f32_to_bf16_rn(v.w);
-            out_u2.x = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
-            out_u2.y = static_cast<uint32_t>(b2) | (static_cast<uint32_t>(b3) << 16);
-        } else {
-            uint16_t h0 = f32_to_fp16_rn(v.x);
-            uint16_t h1 = f32_to_fp16_rn(v.y);
-            uint16_t h2 = f32_to_fp16_rn(v.z);
-            uint16_t h3 = f32_to_fp16_rn(v.w);
-            out_u2.x = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
-            out_u2.y = static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16);
-        }
-    }
-    dq_out[idx] = out_u2;
-}
-
 static void launch_exclusive_scan(
     const int32_t* in, int32_t* out, int32_t* scratch, int N, musaStream_t stream
 ) {
@@ -1137,39 +1011,6 @@ int bsa_q2k_to_k2q_fill(
         q2k_scatter_k2q_kernel<<<total_q, 64, 0, stream>>>(
             q2k_indices, q2k_indptr, q2k_num, max_sel, col_cursors, k2q_indices, BH, N_q, N_kv);
     }
-    return static_cast<int>(musaGetLastError());
-}
-
-int bsa_bwd_preprocess_delta(
-    const void* out, const void* dout, float* delta,
-    const uint32_t* q_valid_bits,
-    int32_t B, int32_t H, int32_t S_q, int32_t dtype, void* stream_ptr
-) {
-    musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
-    int total_rows = B * H * S_q;
-    if (total_rows <= 0) return 0;
-    int num_sub_q = (S_q + 63) / 64;
-    int warps_per_blk = 8;
-    int grid = (total_rows + warps_per_blk - 1) / warps_per_blk;
-    bwd_preprocess_delta_d128_kernel<<<grid, 256, 0, stream>>>(
-        out, dout, delta, q_valid_bits, B, H, S_q, num_sub_q, dtype);
-    return static_cast<int>(musaGetLastError());
-}
-
-int bsa_dq_fp32_to_out(
-    const float* dq_fp32, void* dq_out,
-    const uint32_t* q_valid_bits,
-    int32_t B, int32_t H, int32_t S_q, int32_t dtype, void* stream_ptr
-) {
-    musaStream_t stream = reinterpret_cast<musaStream_t>(stream_ptr);
-    int64_t total_vec = (int64_t)B * H * S_q * 32;
-    if (total_vec <= 0) return 0;
-    int num_sub_q = (S_q + 63) / 64;
-    int grid = static_cast<int>((total_vec + 255) / 256);
-    dq_fp32_to_out_d128_kernel<<<grid, 256, 0, stream>>>(
-        reinterpret_cast<const float4*>(dq_fp32),
-        reinterpret_cast<uint2*>(dq_out),
-        q_valid_bits, B, H, S_q, num_sub_q, dtype);
     return static_cast<int>(musaGetLastError());
 }
 

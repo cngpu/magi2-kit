@@ -33,6 +33,11 @@ def export(profile, output, weights=None):
             shutil.copyfile(file, dest)
         for folder in ("profiles", "licenses"):
             shutil.copytree(src / folder, kit / folder)
+        bsa_notice = src / "kernels" / "bsa_mp31" / "NOTICE"
+        if bsa_notice.is_file():
+            dest_notice = kit / "kernels" / "bsa_mp31" / "NOTICE"
+            dest_notice.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(bsa_notice, dest_notice)
         shutil.copyfile(src / "eval" / "README.md", kit / "eval" / "README.md")
         shutil.copytree(src / "examples", out / "examples")
         (out / "weights").mkdir()

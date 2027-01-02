@@ -16,6 +16,13 @@ from typing import Optional, Sequence
 
 CSRC_DIR = Path(__file__).resolve().parent / "csrc"
 
+_MUTLASS_HASH_HEADERS = (
+    Path("mutlass/version.h"),
+    Path("mutlass/mutlass.h"),
+    Path("mute/arch/mma_mp31_sqmma.hpp"),
+    Path("mute/arch/copy_mp31_tme.hpp"),
+)
+
 BASE_FLAGS = (
     "-std=c++17",
     "-fPIC",
@@ -95,11 +102,21 @@ def get_cache_dir() -> Path:
     return base
 
 
+def _mutlass_header_files(inc: Path) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for rel in _MUTLASS_HASH_HEADERS:
+        p = inc / rel
+        if p.is_file():
+            found.append((rel.as_posix(), p))
+    return found
+
+
 def _hash_build(
     sources: Sequence[Path],
     headers: Sequence[Path],
     flags: Sequence[str],
     compiler: Path,
+    extra_hashed_files: Sequence[tuple[str, Path]] = (),
 ) -> str:
     h = hashlib.sha256()
     resolved = compiler.resolve()
@@ -108,6 +125,11 @@ def _hash_build(
     h.update(b"\0")
     for p in (*sources, *headers):
         h.update(p.name.encode())
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    for label, p in extra_hashed_files:
+        h.update(label.encode())
         h.update(b"\0")
         h.update(p.read_bytes())
         h.update(b"\0")
@@ -124,6 +146,7 @@ def build(
     extra_flags: Sequence[str] = (),
     use_mutlass: bool = True,
     mutlass_include: Optional[Path] = None,
+    force_rebuild: bool = False,
 ) -> Path:
     """Compile MUSA sources into a process-safe SHA-256 cached shared object."""
     import fcntl
@@ -141,19 +164,21 @@ def build(
         "-lmusa",
         "-lmusart",
     ]
+    extra_hashed: list[tuple[str, Path]] = []
     if use_mutlass:
         inc = mutlass_include if mutlass_include is not None else find_mutlass_include()
         flags.append(f"-I{inc}")
+        extra_hashed = _mutlass_header_files(inc)
     flags.extend(extra_flags)
 
     compiler_path = Path(compiler)
-    digest = _hash_build(src_paths, hdr_paths, flags, compiler_path)
+    digest = _hash_build(src_paths, hdr_paths, flags, compiler_path, extra_hashed_files=extra_hashed)
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     dest = cache / f"{name}_{digest}.so"
 
     with (cache / f"{name}_{digest}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if not dest.is_file():
+        if force_rebuild or not dest.is_file():
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 tmp_so = Path(tmp) / f"{name}.so"
                 cmd = [str(compiler_path), *(str(p) for p in src_paths), *flags, "-o", str(tmp_so)]
@@ -183,13 +208,27 @@ def compile_and_load(
     compiler = find_mcc()
     if compiler is None:
         raise FileNotFoundError("mcc compiler not found in BSA_MP31_MCC, MCC, MUSA_HOME, or PATH")
+    cache = get_cache_dir()
     so_path = build(
         name,
         sources,
         compiler,
-        get_cache_dir(),
+        cache,
         headers=headers,
         extra_flags=extra_flags,
         use_mutlass=use_mutlass,
     )
-    return ctypes.CDLL(str(so_path))
+    try:
+        return ctypes.CDLL(str(so_path))
+    except OSError:
+        so_path = build(
+            name,
+            sources,
+            compiler,
+            cache,
+            headers=headers,
+            extra_flags=extra_flags,
+            use_mutlass=use_mutlass,
+            force_rebuild=True,
+        )
+        return ctypes.CDLL(str(so_path))

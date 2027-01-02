@@ -88,6 +88,14 @@ def run_worker(profile, cfg, infer):
         from lightx2v.models.schedulers.magi2.euler_scheduler import Magi2EulerScheduler
 
         scheduler_cls = Magi2EulerScheduler
+    pre_infer_cls = None
+    if sparse_cfg.enabled:
+        try:
+            from lightx2v.models.networks.magi2.infer.pre_infer import Magi2PreInfer
+
+            pre_infer_cls = Magi2PreInfer
+        except ImportError:
+            pre_infer_cls = None
     headroom_gib = profile.get("decode_headroom_gib")
     headroom = int(headroom_gib) * 1024**3 if headroom_gib is not None else None
     stats = None
@@ -118,6 +126,7 @@ def run_worker(profile, cfg, infer):
                 sparse_attn=sparse_cfg if sparse_cfg.enabled else None,
                 runner_cls=Magi2Runner,
                 scheduler_cls=scheduler_cls,
+                pre_infer_cls=pre_infer_cls,
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
                 headroom=headroom,
