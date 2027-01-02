@@ -9,6 +9,7 @@ from pathlib import Path
 import torch.distributed as dist
 
 from ..integrations.lightx2v.batch import run_one
+from ..integrations.lightx2v.taylor import DEFAULT_STEPS
 from .http import listen
 
 LOG = logging.getLogger(__name__)
@@ -33,6 +34,8 @@ def service(options, schemas, default):
                     options["profile"],
                     default,
                     schemas,
+                    default_steps=options.get("default_steps", DEFAULT_STEPS),
+                    lora=options.get("lora"),
                 )
             )
             jobs = http.jobs

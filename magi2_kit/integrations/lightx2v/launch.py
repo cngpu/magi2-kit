@@ -32,8 +32,24 @@ def main():
 
 
 def run_worker(profile, cfg, infer):
+    lora_cfg = profile.get("lora")
+    lora = None
+    if lora_cfg:
+        from .lora import LoraAdapter
+
+        lora = LoraAdapter(
+            lora_cfg["path"],
+            lora_scale=lora_cfg.get("lora_scale", lora_cfg.get("scale", 1.0)),
+        )
     if profile["backend"] != "musa_mp31" or profile["policy"] == "full-fp8-channel":
-        return infer()
+        if lora is None:
+            return infer()
+        from lightx2v.models.networks.magi2.model import Magi2Model
+
+        from .adapter import lora_hooks
+
+        with lora_hooks(Magi2Model, lora):
+            return infer()
     from lightx2v.models.networks.magi2 import checkpoint_io, kernels
     from lightx2v.models.networks.magi2.infer import transformer_infer
     from lightx2v.models.networks.magi2.model import Magi2Model
@@ -75,6 +91,7 @@ def run_worker(profile, cfg, infer):
     headroom_gib = profile.get("decode_headroom_gib")
     headroom = int(headroom_gib) * 1024**3 if headroom_gib is not None else None
     stats = None
+    profiler = None
     with ExitStack() as stack:
         if recipe["policy"] == BACKBONE:
             from lightx2v.models.networks.magi2.weights.common import Magi2MultiHeadMoEWeights
@@ -85,6 +102,10 @@ def run_worker(profile, cfg, infer):
 
             stats = RoutingCounters()
             stack.enter_context(stats.observe(Magi2Runner, scheduler_cls))
+        if profile.get("profile_moe_dir"):
+            from .moe_profiler import MoeProfiler
+
+            profiler = MoeProfiler()
         stack.enter_context(
             hooks(
                 Magi2Model,
@@ -100,11 +121,15 @@ def run_worker(profile, cfg, infer):
                 resident=profile["resident_moe_layers"] if profile.get("stream_offload") else None,
                 stats=stats,
                 headroom=headroom,
+                profiler=profiler,
+                lora=lora,
             )
         )
         result = infer()
         if stats is not None:
             stats.save(profile["stats_dir"], int(os.environ["RANK"]), recipe["heads"])
+        if profiler is not None:
+            profiler.save_rank(profile["profile_moe_dir"], int(os.environ["RANK"]))
         return result
 
 
